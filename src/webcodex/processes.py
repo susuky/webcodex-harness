@@ -118,7 +118,8 @@ class Processes:
             if self.db.execute("SELECT 1 FROM processes WHERE id=?", (process_id,)).fetchone():
                 self.row(process_id, task_id)
                 return process_id
-            if len(self.active) >= self.config.max_processes:
+            limit = self.config.max_processes
+            if limit is not None and len(self.active) >= limit:
                 raise ValueError("Too many running processes; cancel or wait for one first")
             if not argv or not argv[0] or any("\x00" in arg for arg in argv):
                 raise ValueError("A nonempty command without NUL characters is required")

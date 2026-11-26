@@ -188,6 +188,8 @@ backup 依要求複製設定與 SQLite 資料庫。日常工具、專案授權�
 
 ## 容量與保留期限
 
+每個 Runner 預設可同時執行 16 個程序。在 `runner.json` 將 `max_processes` 設成 `null`，下次啟動 Runner 時就會取消這個上限。
+
 設定保留三十天、容量目標 1 GiB，先看預覽：
 
 ```text
