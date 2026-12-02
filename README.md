@@ -54,7 +54,7 @@ Browser automation uses a separately installed Node.js/Chrome provider, with iso
 
 ## Task center
 
-Open `http://127.0.0.1:8765/manage` and sign in with your configured username and password. Installations without a management login use the token in `client.json`.
+Open `http://127.0.0.1:8765/manage` and sign in with your configured username and password. Installations without a management login exchange the Bearer token in `client.json` for a management session. Both methods use a seven-day HttpOnly, SameSite=Strict cookie, so page reloads preserve your login. Older Servers that do not advertise token-session support keep the original token flow.
 
 ![WebCodex task center with example tasks, source filters and task details](docs/images/management.png)
 
@@ -62,7 +62,7 @@ The task center brings Windows, WSL and Ubuntu tasks into one page. Search by ta
 
 The default view shows unfinished tasks. Status filters also cover running or queued work, tasks needing attention, unconfirmed execution status, completed tasks and archived tasks. With write permission, you can mark a task complete, reopen it, archive it or restore it. Archiving pauses new work and dispatch from the task queue. Already dispatched work can finish. Restore the task to resume work or dispatch its queued jobs.
 
-The attention view brings pending questions and approvals together, with an unread filter. With write permission and a supporting source, you can answer questions directly; drafts survive automatic refreshes and task navigation. Favorite frequent tasks, save filter and layout combinations, and opt into notifications.
+The attention view brings pending questions and approvals together, with an unread filter. With write permission and a supporting source, you can answer questions directly; drafts survive automatic refreshes and task navigation. Expand answered questions in task details to review up to 30 recent questions, answers and reply times. Copied summaries and handoff instructions include these decisions. Favorite frequent tasks, save filter and layout combinations, and opt into notifications.
 
 Multiple Servers can appear in one task center through configured sources. See [Task center setup](docs/INSTALLATION.md#統一任務中心). The task center and task card interfaces use Traditional Chinese.
 
