@@ -561,23 +561,25 @@
     if(observedAt<knownAt || observedAt===knownAt && (task.liveness?.runner_last_seen || 0)<(runner.last_seen || 0))return {...task,runner_online:runner.online,stale:!runner.online,liveness:{...task.liveness,runner_last_seen:runner.last_seen,runner_observed_at:knownAt,data_freshness:runner.online?'live':'historical'}};
     runner.online=task.runner_online;runner.observed_at=observedAt;if(task.liveness && 'runner_last_seen' in task.liveness)runner.last_seen=task.liveness.runner_last_seen;return task;
   }
-  const hasPending = task => task.jobs?.length ? task.jobs.some(job=>['queued','running'].includes(job.status)) : Boolean(task.liveness?.work?.pending_count) && task.state!=='pending_approval';
+  const jobCount = (task,state) => task.liveness?.work?.job_counts ? task.liveness.work.job_counts[state] || 0 : (task.jobs || []).filter(job=>job.status===state).length;
+  const hasPending = task => task.liveness?.work?.job_counts ? jobCount(task,'queued')+jobCount(task,'running')>0 : task.jobs?.length ? task.jobs.some(job=>['queued','running'].includes(job.status)) : Boolean(task.liveness?.work?.pending_count) && task.state!=='pending_approval';
+  const hasApproval = task => task.liveness?.work?.job_counts ? jobCount(task,'pending_approval')>0 : task.state==='pending_approval' || (task.jobs || []).some(job=>job.status==='pending_approval');
   const rawRunning = task => (task.processes || []).some(p=>p.status==='running') || Boolean(task.liveness?.work?.running_count);
   const taskSourceStale = task => sources.some(source=>source.id===task.source_id && sourceStale(source));
-  const processState = (process,task) => process.status==='running' ? (!task.runner_online || !process.observed_at || Date.now()/1000-process.observed_at>90 || taskSourceStale(task)?'unconfirmed':'running') : process.display_status || process.status;
+  const processState = (process,task) => process.status==='running' ? (!task.runner_online || !process.observed_at || Date.now()/1000-process.observed_at>90 || taskSourceStale(task)?'unconfirmed':'running') : process.status==='completed' && Number.isInteger(process.exit_code) && process.exit_code!==0 ? 'failed' : process.display_status || process.status;
   const isActive = task => !task.archived && task.status!=='completed' && (hasPending(task) && !taskSourceStale(task) || (task.processes || []).some(p=>processState(p,task)==='running'));
   const hasUnconfirmed = task => !task.archived && task.status!=='completed' && (hasPending(task) && taskSourceStale(task) || (task.processes || []).some(p=>processState(p,task)==='unconfirmed') || Math.max(task.liveness?.work?.running_count || 0,task.liveness?.work?.unconfirmed_count || 0)>(task.processes || []).filter(p=>p.status==='running').length);
-  const needsAction = task => !task.archived && task.status!=='completed' && (task.unanswered_operator_questions || ['waiting_operator','pending_approval','project_changed'].includes(task.state) || (task.jobs || []).some(job=>job.status==='pending_approval'));
+  const needsAction = task => !task.archived && task.status!=='completed' && (task.unanswered_operator_questions || ['waiting_operator','project_changed'].includes(task.state) || hasApproval(task));
   const rank = task => task.archived ? 4 : task.status==='completed' ? 3 : isActive(task) ? 0 : needsAction(task) ? 1 : 2;
   function taskState(task) {
     if(task.status==='completed')return 'completed';
     if(['waiting_operator','project_changed'].includes(task.state))return task.state;
     if(task.unanswered_operator_questions)return 'waiting_operator';
-    if(task.state==='pending_approval' || (task.jobs || []).some(job=>job.status==='pending_approval'))return 'pending_approval';
+    if(hasApproval(task))return 'pending_approval';
     if(hasPending(task) && taskSourceStale(task))return 'needs_confirmation';
     if(hasPending(task) && !task.runner_online)return 'waiting_runner';
-    if((task.jobs || []).some(job=>job.status==='running') || (task.processes || []).some(process=>processState(process,task)==='running'))return 'running';
-    if((task.jobs || []).some(job=>job.status==='queued'))return 'queued';
+    if(jobCount(task,'running') || (task.processes || []).some(process=>processState(process,task)==='running'))return 'running';
+    if(jobCount(task,'queued'))return 'queued';
     if(hasPending(task))return 'active';
     if(taskSourceStale(task))return hasUnconfirmed(task)?'needs_confirmation':'unknown';
     if(task.runner_online===false)return 'waiting_runner';
@@ -632,12 +634,13 @@
   const attentionView=()=>workspaceView()==='attention' || $('state-filter').value==='attention';
   function taskEvents(task) {
     if(!needsAction(task))return [];
-    const event=(kind,id,text,created)=>({key:JSON.stringify([task.source_id,task.id,kind,String(id)]),text,created,task});
+    const event=(kind,id,text,created)=>({key:JSON.stringify([task.source_id,task.id,kind,String(id)]),kind,id:String(id),text,created,task});
     const events=(task.pending_questions || []).map(question=>event('question',question.id,question.question,question.created));
     if(!events.length && (task.unanswered_operator_questions || task.state==='waiting_operator'))events.push(event('question','pending','等待回覆'+(task.unanswered_operator_questions?' '+task.unanswered_operator_questions+' 則':'')));
     const approvals=(task.jobs || []).filter(job=>job.status==='pending_approval');
     for(const job of approvals)events.push(event('approval',job.job_id || job.id || 'pending','等待核准 · '+(job.tool || '操作'),job.created || job.updated));
-    if(!approvals.length && task.state==='pending_approval')events.push(event('approval','pending','等待核准'));
+    if(!approvals.length && hasApproval(task))events.push(event('approval','pending','等待核准'));
+    else if(jobCount(task,'pending_approval')>approvals.length)events.push(event('approval','remaining','另有 '+(jobCount(task,'pending_approval')-approvals.length)+' 筆等待核准'));
     if(task.state==='project_changed')events.push(event('project','changed','專案位置已變更'));
     return events;
   }
@@ -712,7 +715,8 @@
     $('layout-mode').title=counts?counts.unfinished+' 個未完成任務 · 1–10 詳細、11–50 總覽、51 以上密集':'1–10 詳細、11–50 總覽、51 以上密集';
     $('task-order').disabled=workspaceView()==='recent';
     const multiple=activeSources().length>1;
-    for(const option of $('task-order').options)option.textContent=(multiple?'來源 · ':'')+({project:'專案',title:'名稱',created:'建立時間',activity:'最近活動'}[option.value] || option.value);
+    for(const option of $('task-order').options)option.textContent={project:'依專案',title:'任務名稱',created:'建立時間',activity:'最近操作'}[option.value] || option.value;
+    $('task-order').title=multiple?'各來源內依所選方式排序':'任務排序';
     $('attention-shortcut').textContent='待處理 '+(counts?counts.attention+(counts.complete?'':'+'):'—');$('attention-shortcut').classList.toggle('has-attention',Boolean(counts?.attention));
     $('attention-shortcut').title=counts?(counts.complete?'':'至少 ')+counts.attention+' 個待處理'+(counts.stale?' · 含來源待更新資料':'')+' · 顯示目前來源與專案的全部待處理':'顯示目前來源與專案的全部待處理';
     return mode;
@@ -964,8 +968,9 @@
     return rank(a)-rank(b) || (toolStamp(b) || b.updated)-(toolStamp(a) || a.updated) || b.updated-a.updated || identity;
   }
   function visibleTasks() {
+    const queryMatches=new Set(activeSources().filter(source=>source.queryLoaded===queryVersion).flatMap(source=>[...(source.queryMatches || [])]));
     const terms=$('query').value.trim().toLowerCase().split(/\s+/).filter(Boolean),choice=$('state-filter').value,state=choice==='archived'?'all':choice,source=tuple($('source-filter').value,2),project=tuple($('project-filter').value,3),archived=archivedView();
-    return activeSources().flatMap(s=>attentionView()?knownSourceTasks(s):s.tasks).filter(t=>(!attentionView() || !$('attention-unread').checked || taskEvents(t).some(unreadEvent)) && (workspaceView()!=='starred' || favorite(t)) && (workspaceView()!=='recent' || recentIndex(t)>=0) && (workspaceView()!=='attention' || needsAction(t)) && (!source || environment(t)===source[1]) && (!project || t.source_id===project[0] && t.runner===project[1] && t.project===project[2]) && (archived==='all' || Boolean(t.archived)===(archived==='archived')) && (!terms.length || terms.every(term=>[t.title,t.project,t.id,t.runner,t.summary].join(' ').toLowerCase().includes(term))) && (state==='all' || state==='unfinished' && t.status!=='completed' || state==='active' && isActive(t) || state==='attention' && needsAction(t) || state==='unconfirmed' && hasUnconfirmed(t) || state==='completed' && t.status==='completed'))
+    return activeSources().flatMap(s=>attentionView()?knownSourceTasks(s):s.tasks).filter(t=>(!attentionView() || !$('attention-unread').checked || taskEvents(t).some(unreadEvent)) && (workspaceView()!=='starred' || favorite(t)) && (workspaceView()!=='recent' || recentIndex(t)>=0) && (workspaceView()!=='attention' || needsAction(t)) && (!source || environment(t)===source[1]) && (!project || t.source_id===project[0] && t.runner===project[1] && t.project===project[2]) && (archived==='all' || Boolean(t.archived)===(archived==='archived')) && (!terms.length || queryMatches.has(key(t)) || terms.every(term=>[t.title,t.project,t.id,t.runner,t.summary].join(' ').toLowerCase().includes(term))) && (state==='all' || state==='unfinished' && t.status!=='completed' || state==='active' && isActive(t) || state==='attention' && needsAction(t) || state==='unconfirmed' && hasUnconfirmed(t) || state==='completed' && t.status==='completed'))
       .sort(orderTasks);
   }
   function renderRequestControls() {
@@ -1010,17 +1015,42 @@
     return lines.join('\n');
   }
   async function copyText(text,button,element) {
-    const version=sessionVersion;
-    try{await navigator.clipboard.writeText(text);checkSession(version);button.textContent='已複製';}
-    catch(error){if(version!==sessionVersion)return;const disclosure=element.closest('details');if(disclosure)disclosure.open=true;const selection=getSelection(),range=document.createRange();range.selectNodeContents(element);selection.removeAllRanges();selection.addRange(range);button.textContent=document.execCommand('copy')?'已複製':'請手動複製';}
-    setTimeout(()=>{if(version===sessionVersion && button.isConnected)button.textContent=button.dataset.label;},1800);
+    const version=sessionVersion;let copied=false;
+    try{await navigator.clipboard.writeText(text);checkSession(version);copied=true;}
+    catch(error){if(version!==sessionVersion)return false;const disclosure=element.closest('details');if(disclosure)disclosure.open=true;const selection=getSelection(),range=document.createRange();range.selectNodeContents(element);selection.removeAllRanges();selection.addRange(range);copied=document.execCommand('copy');}
+    button.textContent=copied?'已複製':'請手動複製';
+    setTimeout(()=>{if(version===sessionVersion && button.isConnected)button.textContent=button.dataset.label;},1800);return copied;
   }
   function inlineText(element,text) {
-    for(const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g)){
-      if(part.startsWith('`') && part.endsWith('`'))element.append(node('code',part.slice(1,-1)));
-      else if(part.startsWith('**') && part.endsWith('**'))element.append(node('strong',part.slice(2,-2)));
-      else element.append(document.createTextNode(part));
+    const tokens=/`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(((?:[^()\s<>]|\([^()\s<>]*\))+)\)|https?:\/\/[^\s<>"'`，。！？；：、…「」『』【】（）《》〈〉“”‘’]+/gi;
+    let offset=0;
+    for(const match of text.matchAll(tokens)){
+      element.append(document.createTextNode(text.slice(offset,match.index)));
+      const [part,code,strong,label,destination]=match;
+      if(code!==undefined)element.append(node('code',code));
+      else if(strong!==undefined){const bold=node('strong');inlineText(bold,strong);element.append(bold);}
+      else{
+        let href=destination??part;
+        if(destination===undefined){
+          let previous;
+          do{
+            previous=href;href=href.replace(/[.,;:!?]+$/,'');
+            for(const [open,close] of [['(',')'],['[',']'],['{','}']]){
+              if(href.endsWith(close) && href.split(close).length>href.split(open).length)href=href.slice(0,-1);
+            }
+          }while(href!==previous);
+        }
+        let url;
+        try{url=new URL(href);}catch{}
+        if(url && ['http:','https:'].includes(url.protocol)){
+          const link=document.createElement('a');link.textContent=label??href;link.href=href;
+          link.target='_blank';link.rel='noopener';element.append(link);
+          if(destination===undefined)element.append(document.createTextNode(part.slice(href.length)));
+        }else element.append(document.createTextNode(part));
+      }
+      offset=match.index+part.length;
     }
+    element.append(document.createTextNode(text.slice(offset)));
   }
   function summaryBlocks(text) {
     const blocks=[];let paragraph=[],list=null,fence=null;
@@ -1142,7 +1172,8 @@
     const actions=node('div',undefined,'detail-actions');
     const star=node('button',favorite(task)?'已收藏':'收藏');star.id='favorite-task';star.setAttribute('aria-pressed',String(favorite(task)));star.onclick=()=>toggleFavorite(task);actions.append(star);
     const close=node('button','返回列表');close.id='close-detail';close.onclick=()=>closeDetail();actions.append(close);
-    for(const [id,text] of [['copy-prompt','複製接手指令'],['copy-summary','複製摘要']]){const b=node('button',text,id==='copy-prompt'?'primary':'');b.id=id;b.dataset.label=text;b.disabled=id==='copy-prompt' && (task.archived || archiveBusy.has(key(task)));b.addEventListener('click',()=>copyHandoff(task,id));actions.append(b);}
+    const promptLabel=events.length?(task.unanswered_operator_questions || task.state==='waiting_operator'?'複製回覆指令':hasApproval(task)?'複製核准指令':'複製處理指令'):'複製接手指令';
+    for(const [id,text] of [['copy-prompt',promptLabel],['copy-summary','複製摘要']]){const b=node('button',text,id==='copy-prompt'?'primary':'');b.id=id;b.dataset.label=text;b.disabled=id==='copy-prompt' && (task.archived || archiveBusy.has(key(task)));b.addEventListener('click',()=>copyHandoff(task,id));actions.append(b);}
     if(source.can_update_tasks){
       const group=node('div',undefined,'status-action'),button=node('button',statusBusy.has(key(task))?'儲存中…':task.status==='completed'?'重新開啟':'標記完成');
       button.id='task-status';button.disabled=task.archived || statusBusy.has(key(task)) || archiveBusy.has(key(task));button.addEventListener('click',()=>updateTaskStatus(task));group.append(button);
@@ -1169,7 +1200,7 @@
     if(handoffData){
       if(handoffData.taskUpdated!==task.updated)handoff.firstElementChild.append(node('span','更新中…','muted'));
       handoff.append(node('h3','交接摘要'),readingPre('handoff-summary',handoffText(task,handoffData)));
-      if(!task.archived && handoffData.continuation_prompt)handoff.append(node('h3','貼到新的 ChatGPT 對話'),readingPre('handoff-prompt',handoffData.continuation_prompt));
+      if(!task.archived && handoffData.continuation_prompt)handoff.append(node('h3','貼到新的 ChatGPT 對話'),readingPre('handoff-prompt',continuationText(task,handoffData)));
     }
     else handoff.append(node('p',task.handoffError?'交接資料尚未取得。':'讀取中…','muted'));
     handoff.addEventListener('toggle',()=>{if(handoff.open && handoff.isConnected && currentDetail && !currentDetail.handoffError)loadHandoff(currentDetail).catch(()=>{});});d.append(handoff);
@@ -1218,6 +1249,10 @@
     })();
     handoffRequests.set(identity,request);return request;
   }
+  function continuationText(task,data) {
+    const text=data.continuation_prompt,events=taskEvents(task);if(!text || !events.length)return text;
+    return text+'\n\n目前待處理 · task_id: '+task.id+'\n'+events.map(event=>'- '+event.text+(!['pending','remaining','changed'].includes(event.id)?'（'+(event.kind==='question'?'問題':'操作')+' ID: '+event.id+'）':'')).join('\n')+'\n\n請先讀取任務目前狀態，接續處理以上待辦。';
+  }
   async function copyHandoff(task,id) {
     const version=sessionVersion,prompt=id==='copy-prompt';
     if(prompt && (task.archived || archiveBusy.has(key(task))))return;
@@ -1225,9 +1260,10 @@
     try{
       const data=await loadHandoff(task);checkSession(version);if(!data)return;
       if(!currentDetail || !selected || key(selected)!==key(task) || prompt && (currentDetail.archived || data.archived || archiveBusy.has(key(task))))return;
-      const text=id==='copy-summary'?handoffText(currentDetail,data):data.continuation_prompt;
+      const text=id==='copy-summary'?handoffText(currentDetail,data):continuationText(currentDetail,data);
       if(!text)throw new Error('來源未提供接手指令。');
-      await copyText(text,$(id),$(id==='copy-summary'?'handoff-summary':'handoff-prompt'));
+      const copied=await copyText(text,$(id),$(id==='copy-summary'?'handoff-summary':'handoff-prompt'));
+      if(copied && prompt && taskEvents(currentDetail).length)notifyNavigation('已複製待辦與接手指令，貼回 ChatGPT 繼續處理。');
     }catch(error){if(!error.staleSession && version===sessionVersion && currentDetail && selected && key(selected)===key(task)){currentDetail.handoffError=error.message;renderDetails();}}
     finally{if(version===sessionVersion && currentDetail && key(currentDetail)===key(task) && $(id))$(id).disabled=prompt && (currentDetail.archived || archiveBusy.has(key(task)));}
   }
@@ -1372,6 +1408,7 @@
     request.promise=(async()=>{
       try{
         const data=await api(path,undefined,version,request.controller.signal);if(query!==queryVersion || source.stateRequest!==request)return;
+        source.queryLoaded=query;source.queryMatches=new Set(data.tasks.map(key));
         const loaded=data.tasks.filter(task=>!selected?.unavailable || key(task)!==key(selected)),latest=identity && detailCache.get(identity);
         if(latest && selected && key(selected)===identity && !currentDetail?.detailError && !loaded.some(task=>key(task)===identity) && (latest!==detailAtStart || workObserved(latest)>data.observed_at))loaded.push(latest);
         loadRunners(source,data.runners,data.observed_at);if(currentDetail?.source_id===source.id)currentDetail=syncRunner(source,currentDetail);
@@ -1381,7 +1418,7 @@
         if(selected?.source_id===source.id && currentDetail){const task=source.tasks.find(task=>task.id===selected.id);if(task){currentDetail=mergeObserved(currentDetail,task);renderDetails();}}
         if(selected?.source_id===source.id && !currentDetail && detailRequests.has(key(selected))){const task=source.tasks.find(task=>task.id===selected.id);if(task)preview(task);}
       }catch(error){if(error.name!=='AbortError' && query===queryVersion && source.stateRequest===request)sourceFailed(source,error,version);}
-      finally{if(version===sessionVersion && query===queryVersion && source.stateRequest===request && authenticated){source.stateRequest=null;source.loading=false;source.queryLoaded=query;finishSourceRender(version,query);}}
+      finally{if(version===sessionVersion && query===queryVersion && source.stateRequest===request && authenticated){source.stateRequest=null;source.loading=false;finishSourceRender(version,query);}}
     })();
     return request.promise;
   }

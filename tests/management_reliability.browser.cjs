@@ -255,7 +255,8 @@ async function check(name,fn){
    await check("per-source-pagination-keeps-order-and-reading-anchor-"+width,async()=>{
     const data=[...tasks(80).map((t,i)=>({...t,title:"A"+String(i+1).padStart(3,"0")})),...tasks(21).map((t,i)=>task(i+1,{source_id:"windows",title:"B"+String(i+1).padStart(3,"0")}))];
     const s=await scenario(browser,{rows:data,width});await s.start("?order=title");
-    assert.match(await s.page.locator("#task-order option:checked").textContent(),/來源/,"sort control discloses per-source ordering");
+    assert.equal(await s.page.locator("#task-order option:checked").textContent(),"任務名稱","selected sort label stays compact");
+    assert.match(await s.page.locator("#task-order").getAttribute("title"),/各來源內/,"sort control discloses per-source ordering");
     const remote=s.page.locator('.task[data-source="windows"]');
     const before=await remote.evaluateAll(rows=>rows.map(r=>r.dataset.task));
     assert.deepEqual(before,Array.from({length:21},(_,i)=>"task-"+String(i+1).padStart(3,"0")));

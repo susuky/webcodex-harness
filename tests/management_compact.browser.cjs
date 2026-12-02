@@ -29,8 +29,8 @@ function task(index,extra={}){
 }
 const tasks=n=>Array.from({length:n},(_,i)=>task(i+1));
 const unfinished=t=>!t.archived&&t.status!=="completed";
-const attention=t=>unfinished(t)&&(Boolean(t.unanswered_operator_questions)||["waiting_operator","pending_approval","project_changed"].includes(t.state)||t.jobs.some(j=>j.status==="pending_approval"));
-const active=t=>unfinished(t)&&(t.jobs.some(j=>["queued","running"].includes(j.status))||t.processes.some(p=>p.status==="running"&&t.runner_online&&p.observed_at&&now-p.observed_at<=90));
+const attention=t=>unfinished(t)&&(Boolean(t.unanswered_operator_questions)||["waiting_operator","pending_approval","project_changed"].includes(t.state)||(t.liveness?.work?.job_counts?.pending_approval||0)>0||t.jobs.some(j=>j.status==="pending_approval"));
+const active=t=>unfinished(t)&&((t.liveness?.work?.job_counts?.queued||0)+(t.liveness?.work?.job_counts?.running||0)>0||t.jobs.some(j=>["queued","running"].includes(j.status))||t.processes.some(p=>p.status==="running"&&t.runner_online&&p.observed_at&&now-p.observed_at<=90));
 const unconfirmed=t=>unfinished(t)&&t.processes.some(p=>p.status==="running"&&(!t.runner_online||!p.observed_at||now-p.observed_at>90));
 function fixture100(){
  const list=tasks(100);
@@ -50,7 +50,7 @@ function sortRows(rows,order){
   return rank(a)-rank(b)||(b.liveness.conversation.finished_at||b.updated)-(a.liveness.conversation.finished_at||a.updated)||b.updated-a.updated||cmp(ident(a),ident(b));
  });
 }
-async function scenario(browser,{rows=tasks(25),width=1400,colorScheme="light",markup=html,legacy=[]}={}){
+async function scenario(browser,{rows=tasks(25),width=1400,colorScheme="light",markup=html,legacy=[],searchMatch=null}={}){
  const sourceIds=[...new Set(rows.map(t=>t.source_id))];if(!sourceIds.length)sourceIds.push("local");
  const defs=sourceIds.map(id=>({id,label:id==="local"?"ll1":"Windows",runner_labels:{},can_update_tasks:true}));
  const context=await browser.newContext({viewport:{width,height:900},locale:"zh-TW",timezoneId:"Asia/Taipei",hasTouch:width<=760,isMobile:width<=760,colorScheme});
@@ -99,7 +99,7 @@ async function scenario(browser,{rows=tasks(25),width=1400,colorScheme="light",m
    const scoped=pool.filter(t=>(!project||t.project===project)&&(!runner||t.runner===runner)&&(!environment||t.environment_label===environment));
    const ids=url.searchParams.has("ids")?JSON.parse(url.searchParams.get("ids")):null;
    const fields=t=>[t.id,t.title,t.project,t.runner,t.summary].join(" ").toLowerCase();
-   const filtered=sortRows(scoped.filter(t=>(!ids||ids.includes(t.id))&&(!q||q.split(/\s+/).every(term=>fields(t).includes(term)))&&(archived==="all"||Boolean(t.archived)===(archived==="archived"))&&(state==="all"||state==="unfinished"&&t.status!=="completed"||state==="active"&&active(t)||state==="attention"&&attention(t)||state==="unconfirmed"&&unconfirmed(t)||state==="completed"&&t.status==="completed")),url.searchParams.get("order"));
+   const filtered=sortRows(scoped.filter(t=>(!ids||ids.includes(t.id))&&(!q||(searchMatch?searchMatch(t,q):q.split(/\s+/).every(term=>fields(t).includes(term))))&&(archived==="all"||Boolean(t.archived)===(archived==="archived"))&&(state==="all"||state==="unfinished"&&t.status!=="completed"||state==="active"&&active(t)||state==="attention"&&attention(t)||state==="unconfirmed"&&unconfirmed(t)||state==="completed"&&t.status==="completed")),url.searchParams.get("order"));
    const limit=Number(url.searchParams.get("window")||60),offset=Number(url.searchParams.get("offset")||0);
    const counts={unfinished:scoped.filter(unfinished).length,attention:scoped.filter(attention).length,active:scoped.filter(active).length,unconfirmed:scoped.filter(unconfirmed).length};
    const result={tasks:filtered.slice(offset,offset+limit),total_count:filtered.length,next_offset:filtered.length>offset+limit?offset+limit:null,...(!fixture.legacy.has(source)?{scope_counts:counts}:{}),projects:[...new Set(pool.map(t=>t.project))].sort().map(project=>({runner:"local",project,environment_label:source==="local"?"ll1":"Windows"})),runners:[{id:"local",online:true,last_seen:now}],observed_at:now};
@@ -226,6 +226,79 @@ async function snapshotGeometry(browser,width,markup){
    });
   }
   for(const width of [1400,390]){
+   await check("pending-action-copy-and-mobile-sort-"+width,async()=>{
+    const data=[
+     task(1,{state:"waiting_operator",unanswered_operator_questions:1,pending_questions:[{id:"question-price",question:"售價使用 980 元？",created:now}]}),
+     task(2,{source_id:"windows",state:"pending_approval",jobs:[{job_id:"approval-orders",tool:"update_orders",status:"pending_approval",updated:now}]})
+    ];
+    const s=await scenario(browser,{rows:data,width});await s.start();
+    for(const order of ["project","activity","created","title"]){
+     await s.change("task-order",order);
+     const measured=await s.page.locator("#task-order").evaluate(el=>{
+      const css=getComputedStyle(el),canvas=document.createElement("canvas"),ctx=canvas.getContext("2d");ctx.font=css.font;
+      return {label:el.selectedOptions[0].textContent,text:ctx.measureText(el.selectedOptions[0].textContent).width,space:el.clientWidth-parseFloat(css.paddingLeft)-parseFloat(css.paddingRight)};
+     });
+     assert.ok(!measured.label.includes("來源"),"source grouping does not consume the sort label");
+     assert.ok(measured.text<=measured.space+1,"selected sort label fits: "+JSON.stringify(measured));
+    }
+    await s.page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.__copiedPending=text;}}}));
+    for(const [id,source,label,question,eventId] of [
+     ["task-001","local","複製回覆指令","售價使用 980 元？","question-price"],
+     ["task-002","windows","複製核准指令","update_orders","approval-orders"]
+    ]){
+     await rowFor(s,id,source).click();await s.page.locator("#copy-prompt").waitFor({state:"visible"});
+     assert.equal(await s.page.locator("#copy-prompt").innerText(),label);
+     await s.page.locator("#copy-prompt").click();
+     await until(()=>s.page.evaluate(id=>window.__copiedPending?.includes("task_id: "+id),id),"task-specific pending prompt was copied");
+     const text=await s.page.evaluate(()=>window.__copiedPending);
+     assert.ok(text.includes(question));assert.ok(text.includes(eventId));
+     assert.match(await s.page.locator("#navigation-notice").innerText(),/貼回 ChatGPT/);
+     await s.page.locator(width<500?"#task-list-back":"#close-detail").click();
+    }
+    await s.finish();
+   });
+   await check("server-unicode-search-and-failed-query-"+width,async()=>{
+    const data=[task(1,{title:"Straße"}),task(2,{title:"ΟΣ"}),task(3,{title:"Independent task"})];
+    const searchMatch=(t,q)=>q==="strasse"?t.id==="task-001":q==="οσ"?t.id==="task-002":[t.id,t.title,t.project,t.summary].join(" ").toLowerCase().includes(q);
+    const s=await scenario(browser,{rows:data,width,searchMatch});await s.start("?q=STRASSE");
+    await s.waitRows(["local/task-001"]);
+    await s.change("query","οσ");await s.waitRows(["local/task-002"]);
+    s.fixture.offline.add("local");await s.change("query","no-match");await s.waitRows([]);
+    assert.match(await s.page.locator("#results").innerText(),/待更新/);
+    s.fixture.offline.delete("local");await s.change("query","STRASSE");await s.waitRows(["local/task-001"]);
+    await s.finish();
+   });
+   await check("pending-work-beyond-detail-page-"+width,async()=>{
+    const pendingRows=Array.from({length:100},(_,i)=>({job_id:"queued-"+i,tool:"exec_command",status:"queued"}));
+    const approvalRows=Array.from({length:100},(_,i)=>({job_id:"approval-"+i,tool:"exec_command",status:"pending_approval"}));
+    const data=[
+     task(1,{state:"observing",jobs:pendingRows,liveness:{observed_at:now,runner_last_seen:now,work:{running_count:0,pending_count:101,job_counts:{queued:100,running:0,pending_approval:1}}}}),
+     task(2,{state:"observing",jobs:approvalRows,liveness:{observed_at:now,runner_last_seen:now,work:{running_count:0,pending_count:101,job_counts:{queued:1,running:0,pending_approval:100}}}}),
+     task(3,{state:"observing",jobs:[],liveness:{observed_at:now,runner_last_seen:now,work:{running_count:0,pending_count:1,job_counts:{queued:0,running:1,pending_approval:0}}}})
+    ];
+    const s=await scenario(browser,{rows:data,width});await s.start("?state=active&layout=dense");
+    await s.waitRows(["local/task-001","local/task-002","local/task-003"]);
+    assert.match(await rowFor(s,"task-003").innerText(),/執行中/);
+    await choose(s,"state-filter","attention");await s.waitRows(["local/task-001","local/task-002"]);
+    assert.equal(await rowFor(s,"task-001").locator(".attention-event").count(),1,"approval outside detail page has a readable pending event");
+    await s.page.locator("#attention-unread").check();await s.waitRows(["local/task-001","local/task-002"]);
+    assert.match(await s.page.locator("#attention-shortcut").innerText(),/2/);
+    await s.finish();
+   });
+   await check("completed-process-exit-outcomes-"+width,async()=>{
+    const outputs=[
+     {process_id:"failed-import",status:"completed",display_status:"completed",exit_code:1,observed_at:now,output:"Invalid date; import stopped."},
+     {process_id:"successful-build",status:"completed",display_status:"completed",exit_code:0,observed_at:now,output:"Build completed."}
+    ];
+    const s=await scenario(browser,{rows:[task(1,{outputs,processes:outputs})],width});await s.start();
+    await rowFor(s,"task-001").click();await s.page.locator("#executions > summary").click();
+    const failed=s.page.locator(".process").filter({hasText:"failed-import"}),success=s.page.locator(".process").filter({hasText:"successful-build"});
+    assert.match(await failed.locator("summary").innerText(),/失敗 · exit 1/);
+    assert.match(await success.locator("summary").innerText(),/已完成 · exit 0/);
+    await s.page.locator("#log-errors").click();assert.equal(await failed.getAttribute("open"),"");
+    assert.equal(await success.getAttribute("open"),null);
+    await s.finish();
+   });
    await check("settings-keyboard-and-saved-filters-"+width,async()=>{
     const s=await scenario(browser,{rows:tasks(24),width});await s.start();
     await s.page.locator("#view-settings-toggle").click();

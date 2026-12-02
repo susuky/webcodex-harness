@@ -53,7 +53,7 @@ function makeTask(index,options={}){
     environment_label:source==="local"?"ll1":"Windows",runner:"local",
     project:["webcodex","kanso","kaggle"][index%3],
     title:"任務 "+number+" · "+["儀表板回歸","行動介面改善","CUDA 搜尋"][index%3],
-    summary:"已完成本輪檢查，下一步整理可用成果。",status:"active",state:"ready",
+    summary:"已完成檢查，整理可用成果。",status:"active",state:"ready",
     archived:false,runner_online:true,created_at:now-index*100,started_at:now-index*100,updated:now-index*10,
     jobs:[],processes:[],unanswered_operator_questions:false,
     liveness:{observed_at:now,runner_last_seen:now,conversation:{finished_at:now-index*10},work:{running_count:0,pending_count:0}},

@@ -229,6 +229,87 @@ async function check(name, run) {
   });
   try {
     for (const width of [1400, 390]) {
+      await check("summary-links-safe-navigation-" + width, async () => {
+        const s = await scenario(browser, {width});
+        const origin = "https://summary-links.test", plainHttp = "http://summary-links.test/plain";
+        const markdown = origin + "/guide?view=compact&lang=zh#read";
+        const plainHttps = origin + "/plain?view=compact&lang=zh#read";
+        const balanced = origin + "/reference_(v2)";
+        const long = origin + "/" + "long-segment-".repeat(40);
+        const htmlLabel = '<img src=x onerror="window.__summaryInjected=true">';
+        const codeBlock = "[區塊連結](" + origin + "/block)\n" + origin + "/code-block";
+        const allowed = new Set([ORIGIN, origin, new URL(plainHttp).origin]), requests = [], dialogs = [], consoleErrors = [];
+        s.context.on("request", request => requests.push(request.url()));
+        s.page.on("dialog", dialog => { dialogs.push(dialog.type()); dialog.dismiss(); });
+        s.page.on("console", message => { if (message.type() === "error") consoleErrors.push(message.text()); });
+        await s.context.route("**/*", route => {
+          const url = new URL(route.request().url());
+          if (allowed.has(url.origin) && url.origin !== ORIGIN) return route.fulfill({
+            contentType: "text/html; charset=utf-8", body: "<title>Synthetic summary target</title><p>連結已開啟</p>"
+          });
+          return route.abort("blockedbyclient");
+        });
+        s.fixture.rows.find(t => t.id === "logs-c").summary = [
+          "**文件**：[操作說明](" + markdown + ")。",
+          "裸網址 " + plainHttps + "。HTTP " + plainHttp + ".",
+          "**[粗體連結](" + origin + "/bold)**；行內 `" + origin + "/code` 與 `[程式碼](" + origin + "/inline)`。",
+          "括號 (" + balanced + ").",
+          "英文句尾 " + ["period.", "comma,", "semicolon;", "question?", "exclamation!"].map(p => origin + "/" + p).join(" "),
+          "中文句尾 " + origin + "/chinese，後面文字。",
+          "長網址 " + long + "。",
+          "[腳本](javascript:window.__summaryInjected=true) [檔案](file:///tmp/plain.txt) [資料](data:text/html,alert(1))",
+          "[" + htmlLabel + "](" + origin + "/label) " + htmlLabel + " <script>window.__summaryInjected=true</script>",
+          "```text\n" + codeBlock + "\n```"
+        ].join("\n\n");
+        await s.start(); await s.openTask("logs-c");
+        assert.match(await s.page.title(), /WebCodex 任務中心$/);
+        assert.ok(s.page.url().startsWith(ORIGIN + "/manage"));
+        assert.match(await s.page.locator("#detail h2").innerText(), /logs-c/);
+        if (await s.page.locator("#summary-more").count()) await s.page.locator("#summary-more > summary").click();
+        const summary = s.page.locator("#task-summary");
+        const links = await summary.locator("a").evaluateAll(nodes =>
+          nodes.map(a => ({label: a.textContent, href: a.getAttribute("href"), target: a.target, rel: a.rel})));
+        const expected = [
+          ["操作說明", markdown], [plainHttps, plainHttps], [plainHttp, plainHttp],
+          ["粗體連結", origin + "/bold"], [balanced, balanced],
+          ...["period", "comma", "semicolon", "question", "exclamation", "chinese"].map(p => [origin + "/" + p, origin + "/" + p]),
+          [long, long], [htmlLabel, origin + "/label"]
+        ];
+        assert.deepEqual(links.map(a => [a.label, a.href]), expected, "link labels, queries, fragments and sentence punctuation");
+        assert.ok(links.every(a => a.target === "_blank" && a.rel.split(/\s+/).includes("noopener")));
+        assert.deepEqual(await summary.locator("strong").allTextContents(), ["文件", "粗體連結"]);
+        assert.equal(await summary.locator("strong a").count(), 1);
+        assert.deepEqual(await summary.locator("code").allTextContents(),
+          [origin + "/code", "[程式碼](" + origin + "/inline)"]);
+        assert.equal(await summary.locator("pre").textContent(), codeBlock);
+        assert.equal(await summary.locator("code a, pre a, img, script, iframe").count(), 0);
+        assert.match(await summary.textContent(), /\[腳本\]\(javascript:window\.__summaryInjected=true\)/);
+        assert.match(await summary.textContent(), /\[檔案\]\(file:\/\/\/tmp\/plain\.txt\)/);
+        assert.match(await summary.textContent(), /\[資料\]\(data:text\/html,alert\(1\)\)/);
+        assert.equal(await s.page.evaluate(() => window.__summaryInjected), undefined);
+        const overflow = await s.page.evaluate(() => [
+          document.documentElement, document.getElementById("detail"), document.getElementById("task-summary")
+        ].map(el => ({id: el.id || "document", extra: el.scrollWidth - el.clientWidth})));
+        assert.ok(overflow.every(el => el.extra <= 1), "long summary links must wrap: " + JSON.stringify(overflow));
+        await summary.locator("p").first().scrollIntoViewIfNeeded();
+        await s.page.screenshot({path: path.join(output, "summary-links-" + width + ".png")});
+        for (const [label, destination] of [["操作說明", markdown], [plainHttps, plainHttps], [plainHttp, plainHttp]]) {
+          const [opened] = await Promise.all([
+            s.context.waitForEvent("page"),
+            summary.getByRole("link", {name: label, exact: true}).click()
+          ]);
+          await opened.waitForLoadState("domcontentloaded");
+          assert.equal(opened.url(), destination);
+          assert.equal(await opened.title(), "Synthetic summary target");
+          assert.equal(await opened.evaluate(() => window.opener), null);
+          await opened.close();
+        }
+        assert.ok(requests.every(url => allowed.has(new URL(url).origin)), "summary clicks stay on synthetic domains");
+        assert.deepEqual(dialogs, []);
+        assert.deepEqual(consoleErrors, []);
+        assert.equal(await s.page.evaluate(() => window.__summaryInjected), undefined);
+        await s.finish();
+      });
       await check("attention-event-identity-and-read-state-" + width, async () => {
         const s = await scenario(browser, {width}); await s.start(); await s.openAttention();
         await until(async () => (await s.events()).length === 3, "two questions and one approval should be separate events");
