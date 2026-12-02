@@ -15,7 +15,12 @@ from starlette.routing import Route
 
 from .config import identifier
 from .connections import REASONS, public_details, safe_details
-from .management import PROCESS_FRESH_SECONDS, execution_freshness, requested_status
+from .management import (
+    PROCESS_FRESH_SECONDS,
+    execution_freshness,
+    requested_answer,
+    requested_status,
+)
 from .store import INTERNAL_OBSERVATION_PREFIXES, TaskArchived
 
 
@@ -1301,6 +1306,80 @@ class Sources:
             await self.source_failed(owner, source_id, "refresh", error, started)
             return self.response({"source_id": source_id, "error": str(error)}, 502)
 
+    async def answer_question(self, request):
+        owner = self.management.owner(request)
+        source_id = request.path_params["source_id"]
+        source = self.source(owner, source_id)
+        if source is None:
+            response = await self.management.answer_question(request)
+            return self.response(
+                {"source_id": source_id, **json.loads(response.body)}, response.status_code
+            )
+        if "write" not in self.service.config.clients[owner].permissions:
+            return self.response({"error": "沒有回覆問題的權限"}, 403)
+        task_id, question_id = request.path_params["task_id"], request.path_params["question_id"]
+        identifier(task_id)
+        identifier(question_id)
+        value = requested_answer(await request.json())
+        if task_id in self.archived_ids(owner, source_id):
+            return self.response({"error": "請先還原任務"}, 409)
+        started = time.monotonic()
+        try:
+            async with self.remote_client(owner, source_id) as client:
+                response = await client.post(
+                    f"/api/manage/tasks/{task_id}/questions/{question_id}/answer",
+                    json={"answer": value},
+                )
+            if response.status_code in {401, 403}:
+                return self.response({"error": "來源未授權回覆這個任務的問題"}, 403)
+            if response.status_code == 404:
+                return self.response({"error": "問題不存在或來源尚未支援直接回覆"}, 404)
+            if response.status_code == 409:
+                return self.response({"error": "問題已回覆或任務已結束，請重新整理"}, 409)
+            if response.status_code == 400:
+                return self.response({"error": "來源無法接受這則回覆"}, 400)
+            if not response.is_success:
+                raise SourceUnavailable(
+                    "未取得回覆結果", "source_http_error", http_status=response.status_code
+                )
+            result = response.json()
+            if (
+                not isinstance(result, dict)
+                or result.get("task_id") != task_id
+                or result.get("question_id") != question_id
+                or result.get("answered") is not True
+                or type(result.get("remaining_questions")) is not int
+                or result["remaining_questions"] < 0
+                or type(result.get("answered_at")) not in {int, float}
+                or not math.isfinite(result["answered_at"])
+            ):
+                raise SourceUnavailable("未取得來源的回覆確認")
+            await self.source_recovered(owner, source_id, "answer")
+            return self.response(
+                {
+                    "source_id": source_id,
+                    **{
+                        key: result[key]
+                        for key in (
+                            "task_id",
+                            "question_id",
+                            "answered",
+                            "remaining_questions",
+                            "answered_at",
+                        )
+                    },
+                }
+            )
+        except (SourceUnavailable, httpx.HTTPError, ValueError) as error:
+            if not isinstance(error, SourceUnavailable):
+                error = SourceUnavailable.transport(error, "未取得來源回應")
+            await self.source_failed(owner, source_id, "answer", error, started)
+            return self.response({"error": "未取得來源確認，請重新整理問題狀態"}, 502)
+        finally:
+            key = (owner, source_id)
+            async with self.locks.setdefault(key, asyncio.Lock()):
+                self.catalogs.pop(key, None)
+
     async def set_status(self, request):
         owner = self.management.owner(request)
         source_id, task_id = request.path_params["source_id"], request.path_params["task_id"]
@@ -1404,9 +1483,14 @@ class Sources:
             except SourceUnavailable as error:
                 data["date_error"] = str(error)
         await self.source_recovered(owner, source_id, "tasks")
-        return execution_freshness(
-            {**data, **self.archive_flags(data, self.archived_ids(owner, source_id))}
+        data = {**data, **self.archive_flags(data, self.archived_ids(owner, source_id))}
+        data["can_answer_questions"] = (
+            data.get("can_answer_questions") is True
+            and "write" in self.service.config.clients[owner].permissions
+            and not data["archived"]
+            and data["status"] != "completed"
         )
+        return execution_freshness(data)
 
     async def detail(self, request):
         owner = self.management.owner(request)
@@ -1489,6 +1573,11 @@ def source_routes(sources: Sources) -> list[Route]:
         Route("/api/manage/sources/{source_id}/state", sources.state, methods=["GET"]),
         Route("/api/manage/sources/{source_id}/refresh", sources.refresh, methods=["POST"]),
         Route("/api/manage/sources/{source_id}/tasks/{task_id}", sources.detail, methods=["GET"]),
+        Route(
+            "/api/manage/sources/{source_id}/tasks/{task_id}/questions/{question_id}/answer",
+            sources.answer_question,
+            methods=["POST"],
+        ),
         Route(
             "/api/manage/sources/{source_id}/tasks/{task_id}/status",
             sources.set_status,

@@ -12,6 +12,7 @@ from pathlib import Path
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from .config import identifier
 from .store import INTERNAL_OBSERVATION_PREFIXES, TaskArchived, require_unarchived
 
 PROCESS_FRESH_SECONDS = 90
@@ -25,6 +26,19 @@ def requested_status(body: dict) -> str:
     ):
         raise ValueError("Expected active or completed task status")
     return body["status"]
+
+
+def requested_answer(body: dict) -> str:
+    value = body.get("answer") if isinstance(body, dict) else None
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"answer"}
+        or not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 16000
+    ):
+        raise ValueError("Answer must contain 1–16,000 characters")
+    return value
 
 
 def execution_freshness(task: dict, *, now: float | None = None) -> dict:
@@ -390,9 +404,60 @@ class Management:
             headers={"Cache-Control": "no-store"},
         )
 
+    async def answer_question(self, request):
+        owner = self.owner(request)
+        if "write" not in self.service.config.clients[owner].permissions:
+            return JSONResponse({"error": "沒有回覆問題的權限"}, 403)
+        task_id, question_id = request.path_params["task_id"], request.path_params["question_id"]
+        identifier(task_id)
+        identifier(question_id)
+        value = requested_answer(await request.json())
+        try:
+            task = self.task(owner, task_id)
+        except ValueError:
+            return JSONResponse({"error": "任務不存在或無權存取"}, 404)
+        if task["archived_at"] is not None:
+            return JSONResponse({"error": "請先還原任務"}, 409)
+        if task["status"] == "completed":
+            return JSONResponse({"error": "任務已完成"}, 409)
+        store = self.service.store
+        with store.db:
+            changed = store.db.execute(
+                "UPDATE questions SET answer=? WHERE id=? AND task_id=? AND answer IS NULL",
+                (value, question_id, task_id),
+            )
+            if not changed.rowcount:
+                exists = store.one(
+                    "SELECT id FROM questions WHERE id=? AND task_id=?", (question_id, task_id)
+                )
+                return JSONResponse(
+                    {"error": "問題已回覆" if exists else "問題不存在"}, 409 if exists else 404
+                )
+            answered_at = time.time()
+            store.event(task_id, "question.answered", {"question_id": question_id})
+            remaining = store.one(
+                "SELECT count(*) AS count FROM questions WHERE task_id=? AND answer IS NULL",
+                (task_id,),
+            )["count"]
+        return JSONResponse(
+            {
+                "task_id": task_id,
+                "question_id": question_id,
+                "answered": True,
+                "remaining_questions": remaining,
+                "answered_at": answered_at,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     def detail_data(self, owner: str, task_id: str) -> dict:
         task = self.task(owner, task_id)
         result = self.describe(task)
+        result["can_answer_questions"] = (
+            {"read", "write"} <= self.service.config.clients[owner].permissions
+            and task["archived_at"] is None
+            and task["status"] != "completed"
+        )
         result["plan"] = task["plan"]
         result["outputs"] = []
         for process in result["processes"][:20]:
@@ -481,5 +546,10 @@ def management_routes(management: Management, sources) -> list[Route]:
         Route("/api/manage/refresh", management.refresh, methods=["POST"]),
         Route("/api/manage/tasks/{task_id}", management.detail, methods=["GET"]),
         Route("/api/manage/tasks/{task_id}/status", management.set_status, methods=["POST"]),
+        Route(
+            "/api/manage/tasks/{task_id}/questions/{question_id}/answer",
+            management.answer_question,
+            methods=["POST"],
+        ),
         *source_routes(sources),
     ]
