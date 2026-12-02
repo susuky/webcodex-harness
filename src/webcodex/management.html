@@ -405,6 +405,11 @@
   .question-reply textarea:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
   .reply-actions { display:flex; align-items:center; gap:.5rem; }
   .reply-error { font-size:.8125rem; }
+  .answer-entry { padding-block:.75rem; }
+  .answer-entry + .answer-entry { border-block-start:1px solid var(--line); }
+  .answer-entry h4 { font-size:.875rem; }
+  .answer-text { margin-block:.375rem; white-space:pre-wrap; overflow-wrap:anywhere; font-size:.875rem; }
+  .answer-time { color:var(--muted); font-size:.75rem; }
   .status-context { margin-block:.5rem; font-size:.8125rem; color:var(--muted); }
   .log-tools { position:sticky; inset-block-start:0; z-index:2; background:var(--panel); padding-block:.375rem; display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin-block:.5rem; }
   .log-tools label { flex:1 1 12rem; min-inline-size:0; }
@@ -605,7 +610,7 @@
     const progress=task.status==='completed'?planProgress(task):null;
     return progress && progress.completed<progress.total?'已標記完成':label(taskState(task));
   };
-  let token='',authenticated=false,cookieSession=false,passwordEnabled=null,sources=[],selected=null,currentDetail=null,currentHandoff=null;
+  let token='',authenticated=false,cookieSession=false,passwordEnabled=null,tokenLoginEnabled=false,sources=[],selected=null,currentDetail=null,currentHandoff=null;
   const detailCache=new Map(),detailRequests=new Map(),observationRequests=new Map(),handoffCache=new Map(),handoffRequests=new Map(),archiveBusy=new Set(),statusBusy=new Set(),questionReplies=new Map(),questionBusy=new Set();
   let sessionVersion=0,queryVersion=0,selectionVersion=0,busy=null,paging=false,timer=null,clockTimer=null,queryTimer=null,connectionStale=false,connectionIncidents=[],connectionAvailability=[],connectionsLoaded=false,connectionsBusy=null;
   let queryPending=false;
@@ -1021,6 +1026,13 @@
     if(anchor)panel.scrollTop+=anchor.row.getBoundingClientRect().top-heading.getBoundingClientRect().bottom-anchor.offset;
     renderAttentionControls();renderLanding();
   }
+  function answeredQuestions(task) {
+    return Array.isArray(task.answered_questions)?task.answered_questions.filter(question=>question && typeof question.id==='string' && typeof question.question==='string' && typeof question.answer==='string'):[];
+  }
+  function answeredText(task) {
+    const answers=answeredQuestions(task);
+    return answers.length?'近期已回覆\n'+answers.map(question=>'問題：'+question.question+'\n回覆：'+question.answer+'\n回覆時間：'+stamp(question.answered_at)).join('\n\n'):'';
+  }
   function handoffText(task,data) {
     const h=data.handoff || {},lines=[task.title,task.source_label+' / '+task.runner+' / '+task.project,'task_id: '+task.id,'摘要時間：'+stamp(h.updated_at || data.taskUpdated || task.updated)];
     if(h.summary)lines.push('',h.summary);
@@ -1028,6 +1040,7 @@
       if(!value?.length)continue;lines.push('',heading);
       for(const item of value)lines.push('- '+(typeof item==='string'?item:item.step?label(item.status)+' · '+item.step:JSON.stringify(item)));
     }
+    const answers=answeredText(task);if(answers)lines.push('',answers);
     for(const p of h.unread_outputs || [])lines.push('','背景工作 '+p.process_id+' · '+label(processState(p,task))+(p.exit_code!=null?' · exit '+p.exit_code:''),'觀察時間：'+stamp(p.observed_at),...(p.output?[p.output]:[]));
     return lines.join('\n');
   }
@@ -1191,6 +1204,21 @@
     }
     placeChildren(section,rows);return section;
   }
+  function renderAnsweredQuestions(answers,previous) {
+    const history=previous || node('details');history.id='answered-questions';
+    const summary=history.querySelector('summary') || node('summary');summary.textContent=answers.length>=30?'已回覆 · 最近 30 則':'已回覆 '+answers.length;
+    const existing=new Map([...history.querySelectorAll('.answer-entry')].map(entry=>[entry.dataset.questionId,entry])),rows=[summary];
+    for(const question of answers){
+      let entry=existing.get(question.id);
+      if(!entry){entry=node('article',undefined,'answer-entry');entry.dataset.questionId=question.id;entry.append(node('h4'),node('p',undefined,'answer-text'),node('time',undefined,'answer-time'));}
+      const title=entry.querySelector('h4'),answer=entry.querySelector('.answer-text'),time=entry.querySelector('time');
+      if(title.textContent!==question.question)title.textContent=question.question;
+      if(answer.answerText!==question.answer){answer.replaceChildren();inlineText(answer,question.answer);answer.answerText=question.answer;}
+      time.textContent=stamp(question.answered_at);if(question.answered_at)time.dateTime=new Date(question.answered_at*1000).toISOString();
+      rows.push(entry);
+    }
+    placeChildren(history,rows);return history;
+  }
   async function answerQuestion(task,event) {
     const identity=key(task),version=sessionVersion,source=sources.find(source=>source.id===task.source_id),state=questionReplies.get(event.key),answer=state?.text;
     if(!answer?.trim() || state.sending || questionBusy.has(identity) || !canReply(task))return;
@@ -1201,6 +1229,7 @@
       const apply=item=>{
         const newer=workObserved(item)>result.answered_at;
         item.pending_questions=(item.pending_questions || []).filter(question=>String(question.id)!==event.id);
+        item.answered_questions=[{id:event.id,question:event.text,answer,created:event.created,answered_at:result.answered_at},...answeredQuestions(item).filter(question=>question.id!==event.id)].sort((a,b)=>(b.answered_at || 0)-(a.answered_at || 0)).slice(0,30);
         if(!newer){item.unanswered_operator_questions=result.remaining_questions;if(!result.remaining_questions && item.state==='waiting_operator')item.state='ready';}
       };
       for(const item of source.tasks)if(item.id===task.id)apply(item);
@@ -1213,7 +1242,7 @@
       if(source.countScope===navigationScope() && source.scopeCounts)for(const field of Object.keys(after))source.scopeCounts[field]=Math.max(0,(source.scopeCounts[field] || 0)+after[field]-before[field]);
       state.sending=false;questionBusy.delete(identity);questionReplies.delete(event.key);source.totalCount=null;queryVersion++;
       renderTasks();renderDetails();notifyNavigation('已送出回覆');
-      if(focusReply && selected && key(selected)===identity)$('task-attention')?.querySelector('textarea')?.focus({preventScroll:true});
+      if(focusReply && selected && key(selected)===identity)($('task-attention')?.querySelector('textarea') || $('answered-questions')?.querySelector('summary'))?.focus({preventScroll:true});
       await refresh(true);
     }catch(error){
       if(!error.staleSession && version===sessionVersion){state.error='回覆未送出：'+error.message;if(error.status===409){queryVersion++;detailRequests.delete(identity);notifyNavigation(state.error);refresh(true).catch(()=>{});}}
@@ -1234,6 +1263,8 @@
     const source=sources.find(s=>s.id===task.source_id);
     const events=taskEvents(task);
     if(events.length){const previous=sameTask && $('task-attention'),attention=renderTaskAttention(task,events,previous);d.append(previous?Object.assign(node('section'),{id:'task-attention'}):attention);if(previous)preserved.push(previous);}
+    const answers=answeredQuestions(task);
+    if(answers.length){const previous=sameTask && $('answered-questions'),history=renderAnsweredQuestions(answers,previous);d.append(previous?Object.assign(node('details'),{id:'answered-questions'}):history);if(previous)preserved.push(previous);}
     if(sourceStale(source))d.append(node('p','來源連線待更新 · 上次讀取 '+stamp(source.observed_at)+(source.error?' · '+source.error:''),'offline status-context'));
     else if(taskState(task)==='waiting_runner')d.append(node('p','執行環境離線 · 最近心跳 '+stamp(task.liveness?.runner_last_seen),'status-context'));
     else if(taskState(task)==='needs_confirmation')d.append(node('p','執行狀態待確認 · 最近確認 '+stamp(processStamp(task)),'status-context'));
@@ -1326,8 +1357,9 @@
     handoffRequests.set(identity,request);return request;
   }
   function continuationText(task,data) {
-    const text=data.continuation_prompt,events=taskEvents(task);if(!text || !events.length)return text;
-    return text+'\n\n目前待處理 · task_id: '+task.id+'\n'+events.map(event=>'- '+event.text+(!['pending','remaining','changed'].includes(event.id)?'（'+(event.kind==='question'?'問題':'操作')+' ID: '+event.id+'）':'')).join('\n')+'\n\n請先讀取任務目前狀態，接續處理以上待辦。';
+    const text=data.continuation_prompt,events=taskEvents(task),answers=answeredText(task);if(!text)return text;
+    const pending=events.length?'\n\n目前待處理 · task_id: '+task.id+'\n'+events.map(event=>'- '+event.text+(!['pending','remaining','changed'].includes(event.id)?'（'+(event.kind==='question'?'問題':'操作')+' ID: '+event.id+'）':'')).join('\n')+'\n\n請先讀取任務目前狀態，接續處理以上待辦。':'';
+    return text+pending+(answers?'\n\n'+answers:'');
   }
   async function copyHandoff(task,id) {
     const version=sessionVersion,prompt=id==='copy-prompt';
@@ -1522,8 +1554,8 @@
     await Promise.allSettled([details(version),loadConnections(version),...requests]);
     if(version===sessionVersion && query===queryVersion && authenticated){connectionStale=false;finishSourceRender(version,query);renderDetails();$('error').textContent='';}
   }
-  async function authRequest(path,body) {
-    const response=await fetch('/api/manage/'+path,{method:body?'POST':'GET',credentials:'same-origin',headers:body?{'Content-Type':'application/json'}:{},...(body?{body:JSON.stringify(body)}:{}),cache:'no-store'}),data=await response.json();
+  async function authRequest(path,body,bearer) {
+    const response=await fetch('/api/manage/'+path,{method:body?'POST':'GET',credentials:'same-origin',headers:{...(body?{'Content-Type':'application/json'}:{}),...(bearer?{Authorization:'Bearer '+bearer}:{})},...(body?{body:JSON.stringify(body)}:{}),cache:'no-store'}),data=await response.json();
     if(!response.ok){const error=new Error(data.error || '連線失敗');error.status=response.status;throw error;}return data;
   }
   function showAuth() {
@@ -1546,11 +1578,13 @@
     const version=++sessionVersion;$('login').disabled=true;$('auth-error').textContent='';
     try{
       if(passwordEnabled===null){
-        const state=await authRequest('session');if(version!==sessionVersion)return;passwordEnabled=state.password_enabled;
+        const state=await authRequest('session');if(version!==sessionVersion)return;passwordEnabled=state.password_enabled;tokenLoginEnabled=state.token_login_enabled===true;
         if(state.authenticated){authenticated=true;cookieSession=true;await connect(version);return;}
         if(passwordEnabled===false){showAuth();$('credential').value='';$('credential').focus();return;}
       }
-      if(passwordEnabled!==false){await authRequest('login',{username:$('username').value.trim(),password:value});if(version!==sessionVersion)return;location.reload();return;}else{cookieSession=false;token=value;}
+      if(passwordEnabled!==false){await authRequest('login',{username:$('username').value.trim(),password:value});if(version!==sessionVersion)return;location.reload();return;}
+      else if(tokenLoginEnabled){await authRequest('login',{},value);if(version!==sessionVersion)return;cookieSession=true;token='';$('credential').value='';}
+      else{cookieSession=false;token=value;}
       authenticated=true;await connect(version);
     }catch(error){if(version===sessionVersion){authenticated=false;token='';showAuth();$('auth-error').textContent=error.message;$('credential').focus();}}
     finally{if(version===sessionVersion)$('login').disabled=false;}
@@ -1579,7 +1613,7 @@
   async function initialize() {
     const version=++sessionVersion;
     try{
-      const state=await authRequest('session');if(version!==sessionVersion)return;passwordEnabled=state.password_enabled;
+      const state=await authRequest('session');if(version!==sessionVersion)return;passwordEnabled=state.password_enabled;tokenLoginEnabled=state.token_login_enabled===true;
       if(state.authenticated){authenticated=true;cookieSession=true;await connect(version);}else showAuth();
     }catch(error){if(version===sessionVersion && !error.staleSession){showAuth();$('auth-error').textContent=error.message;}}
   }

@@ -157,10 +157,14 @@ async def test_portal_archives_at_the_source_and_preserves_existing_process(harn
             controller_before = remote.store.rows("SELECT * FROM task_controllers")
             handoff = (await portal.get(base + "/handoff")).json()
             assert handoff["handoff"]["goal"] == "Windows 長工作"
+            assert handoff["continuation_prompt"].index("task_get") < handoff[
+                "continuation_prompt"
+            ].index("task_takeover")
             assert (
                 task_id in handoff["continuation_prompt"]
                 and "task_takeover" in handoff["continuation_prompt"]
-                and "task_get" not in handoff["continuation_prompt"]
+                and "task_get" in handoff["continuation_prompt"]
+                and "只有使用者明確要求轉移控制權時" in handoff["continuation_prompt"]
                 and "work_on_project" not in handoff["continuation_prompt"]
             )
             assert remote.store.one("SELECT count(*) AS n FROM jobs")["n"] == jobs_before

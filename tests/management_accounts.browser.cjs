@@ -69,7 +69,7 @@ function sortRows(rows,order){
     return priority(a)-priority(b)||(b.liveness.conversation.finished_at||b.updated)-(a.liveness.conversation.finished_at||a.updated)||b.updated-a.updated||compare(identity(a),identity(b));
   });
 }
-async function scenario(browser,{tasks=makeTasks(24),width=1400,touch=false,colorScheme="light",sources,metadata=true,heldSource,detailErrors={},passwordEnabled=true}={}){
+async function scenario(browser,{tasks=makeTasks(24),width=1400,touch=false,colorScheme="light",sources,metadata=true,heldSource,detailErrors={},passwordEnabled=true,tokenLoginEnabled=false}={}){
   const sourceIds=sources||[...new Set(tasks.map(t=>t.source_id))];
   if(!sourceIds.length)sourceIds.push("local");
   const definitions=sourceIds.map(id=>({id,label:id==="local"?"ll1":"Windows",runner_labels:{},can_update_tasks:true}));
@@ -86,13 +86,17 @@ async function scenario(browser,{tasks=makeTasks(24),width=1400,touch=false,colo
     if(url.origin!==ORIGIN)return route.abort("blockedbyclient");
     if(p==="/manage")return route.fulfill({contentType:"text/html; charset=utf-8",body:html});
     const bearer=request.headers().authorization?.replace(/^Bearer /,"");
-    if(bearer){fixture.owner=bearer;fixture.authenticated=true;}
-    const call={owner:fixture.owner,path:p,method:request.method(),query:Object.fromEntries(url.searchParams),completed:false};
+    if(bearer&&!tokenLoginEnabled){fixture.owner=bearer;fixture.authenticated=true;}
+    const call={owner:fixture.owner,path:p,method:request.method(),authorization:request.headers().authorization,query:Object.fromEntries(url.searchParams),completed:false};
     calls.push(call);
     const answer=async(body,status=200)=>{await route.fulfill({json:body,status}).catch(()=>{});call.completed=true;};
-    if(p.endsWith("/session"))return answer({authenticated:fixture.authenticated,password_enabled:passwordEnabled,owner:fixture.owner});
+    if(p.endsWith("/session"))return answer({authenticated:fixture.authenticated,password_enabled:passwordEnabled,token_login_enabled:tokenLoginEnabled,owner:fixture.owner});
     if(p.endsWith("/logout")){fixture.authenticated=false;return answer({authenticated:false});}
-    if(p.endsWith("/login")){fixture.owner=request.postDataJSON().username;fixture.authenticated=true;return answer({authenticated:true});}
+    if(p.endsWith("/login")){
+      const owner=tokenLoginEnabled?{"synthetic-token-for-account-a":"account-a","synthetic-token-for-account-b":"account-b"}[bearer]:request.postDataJSON().username;
+      if(!owner)return answer({error:"Token 無效"},401);
+      fixture.owner=owner;fixture.authenticated=true;return answer({authenticated:true});
+     }
     if(!fixture.authenticated)return answer({error:"Synthetic session expired"},401);
     if(p.endsWith("/state")&&fixture.expireNextState){fixture.expireNextState=false;fixture.authenticated=false;return answer({error:"Synthetic session expired"},401);}
     if(p.endsWith("/sources"))return answer({sources:definitions,preference_scope:fixture.owner});
@@ -240,6 +244,34 @@ const detailCalls=(s,owner)=>s.calls.filter(c=>c.owner===owner&&/\/tasks\/[^/]+$
     assert.equal(new URL(s.page.url()).search,"");
     await loginAs(s,"account-b");await assertClean(s);
     assert.equal(detailCalls(s,"account-b").length,0);
+    await s.finish();
+   });
+  }
+  for(const width of [1400,390]){
+   await check("token session survives browser reload; "+width,async()=>{
+    const s=await scenario(browser,{tasks:accountTasks(false),width,touch:width===390,passwordEnabled:false,tokenLoginEnabled:true});
+    s.fixture.authenticated=false;await s.page.goto(ORIGIN+"/manage");await s.page.locator("#auth").waitFor();
+    const signIn=async secret=>{await s.page.locator("#credential").fill(secret);await s.page.locator("#login").click();await s.page.waitForFunction(()=>document.getElementById("auth").hidden);await s.settled();};
+    await signIn("synthetic-token-for-account-a");await rememberAContext(s);
+    const login=s.calls.find(c=>c.path.endsWith("/login"));
+    assert.equal(login.authorization,"Bearer synthetic-token-for-account-a","token is exchanged once at login");
+    assert.ok(s.calls.filter(c=>!c.path.endsWith("/login")).every(c=>!c.authorization),"subsequent API requests use the management session");
+    assert.equal(await s.page.locator("#credential").inputValue(),"");
+    const secrets=await s.page.evaluate(()=>JSON.stringify([localStorage,sessionStorage,location.href]));
+    assert.ok(!secrets.includes("synthetic-token-for-account-a"),"raw token is absent from browser storage and URLs");
+    await s.page.reload();await s.settled();
+    assert.equal(await s.page.locator("#auth").isVisible(),false);
+    assert.equal(await s.page.locator("#query").inputValue(),"Alpha");
+    assert.equal(new URL(s.page.url()).searchParams.get("task"),"a-2");
+    assert.match(await s.page.locator("#detail h2").innerText(),/^Alpha 2/);
+    assert.equal(s.calls.filter(c=>c.path.endsWith("/login")).length,1,"reload does not require another credential exchange");
+    await logout(s);await s.page.reload();await s.page.locator("#auth").waitFor();
+    await signIn("synthetic-token-for-account-b");await assertClean(s);
+    assert.ok((await s.page.locator("#tasks").innerText()).includes("Beta"));
+    assert.ok(!(await s.page.locator("#tasks").innerText()).includes("Alpha"));
+    s.fixture.expireNextState=true;await s.page.locator("#refresh").click();await s.page.locator("#auth").waitFor();
+    assert.equal(await s.page.locator("#credential").inputValue(),"");
+    assert.ok(s.calls.filter(c=>!c.path.endsWith("/login")).every(c=>!c.authorization));
     await s.finish();
    });
   }

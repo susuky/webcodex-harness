@@ -459,6 +459,15 @@ class Management:
             and task["status"] != "completed"
         )
         result["plan"] = task["plan"]
+        result["answered_questions"] = self.service.store.rows(
+            "SELECT q.id,q.question,q.answer,q.created,e.created AS answered_at "
+            "FROM events AS e INDEXED BY task_events "
+            "JOIN questions AS q ON q.id=json_extract(e.data,'$.question_id') "
+            "AND q.task_id=e.task_id "
+            "WHERE e.task_id=? AND e.kind='question.answered' AND q.answer IS NOT NULL "
+            "ORDER BY e.id DESC LIMIT 30",
+            (task["id"],),
+        )
         result["outputs"] = []
         for process in result["processes"][:20]:
             # A later observation may be empty. Show the most recent non-empty output too.

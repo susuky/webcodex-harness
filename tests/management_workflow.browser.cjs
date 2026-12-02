@@ -29,7 +29,7 @@ function task(id, options = {}) {
     summary: "檢查目前任務與處理下一步。", status: "active", state: "ready",
     archived: false, runner_online: true, created_at: now - 100, started_at: now - 90,
     updated: now, jobs: [], processes: [], outputs: [], errors: [], plan: [],
-    unanswered_operator_questions: false, pending_questions: [],
+    unanswered_operator_questions: false, pending_questions: [], answered_questions: [],
     liveness: {observed_at: now, runner_last_seen: now, conversation: {finished_at: now},
       work: {running_count: 0, pending_count: 0, unconfirmed_count: 0}},
     ...options
@@ -145,13 +145,15 @@ async function scenario(browser, {width = 1400, accounts = false} = {}) {
       if (!fixture.canWrite || !item.can_answer_questions) return answer({error: "沒有回覆權限"}, 403);
       const text = call.body?.answer;
       if (typeof text !== "string" || !text.trim() || text.length > 16000) return answer({error: "請輸入有效回覆"}, 400);
+      const question = item.pending_questions.find(q => q.id === questionId), answeredAt = Date.now() / 1000;
+      item.answered_questions = [{...question, answer: text, answered_at: answeredAt}, ...item.answered_questions];
       item.pending_questions = item.pending_questions.filter(q => q.id !== questionId);
       item.unanswered_operator_questions = item.pending_questions.length;
       if (!item.pending_questions.length && item.state === "waiting_operator") item.state = "ready";
       item.liveness.observed_at = Date.now() / 1000;
       fixture.answers.push({owner: fixture.owner, task: item.id, question: questionId, answer: text});
       return answer({task_id: item.id, question_id: questionId, answered: true,
-        remaining_questions: item.pending_questions.length, answered_at: Date.now() / 1000});
+        remaining_questions: item.pending_questions.length, answered_at: answeredAt});
     }
     if (p.endsWith("/state")) {
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
@@ -168,7 +170,7 @@ async function scenario(browser, {width = 1400, accounts = false} = {}) {
           state === "completed" && t.status === "completed")).sort((a,b) => a.title.localeCompare(b.title));
       const limit = Number(url.searchParams.get("window") || 60);
       return answer({
-        tasks: rows.slice(0, limit).map(t => { const row = {...t}; delete row.outputs; delete row.errors; return row; }),
+        tasks: rows.slice(0, limit).map(t => { const row = {...t}; delete row.outputs; delete row.errors; delete row.answered_questions; return row; }),
         total_count: rows.length, next_offset: rows.length > limit ? limit : null, observed_at: Date.now() / 1000,
         scope_counts: {unfinished: scoped.filter(unfinished).length, attention: scoped.filter(attention).length,
           active: scoped.filter(active).length, unconfirmed: 0},
@@ -275,6 +277,7 @@ async function check(name, run) {
         await until(async () => await first.count() === 0, "answered question stays visible");
         await until(async () => await form("question-two").locator("button").isDisabled(), "empty second answer remains disabled");
         assert.equal(s.fixture.answers.length, 1);
+        assert.equal(await s.page.locator("#answered-questions > summary").innerText(), "已回覆 1");
         await form("question-two").locator("textarea").fill("保留 report.pdf");
         await form("question-two").locator("button").click();
         await until(async () => await s.page.locator(".question-reply").count() === 0, "all answered forms should disappear");
@@ -284,6 +287,9 @@ async function check(name, run) {
         assert.equal(await s.page.locator('.task[data-task="questions-a"]').count(), 0);
         assert.equal(await s.page.locator('.task[data-task="approval-b"]').count(), 1);
         assert.equal(await s.page.locator("#attention-shortcut").innerText(), "待處理 1");
+        assert.equal(await s.page.locator("#answered-questions > summary").innerText(), "已回覆 2");
+        await s.page.locator("#answered-questions > summary").click();
+        assert.match(await s.page.locator("#answered-questions").innerText(), /保留 report\.pdf/);
         assert.deepEqual(s.fixture.answers.map(x => [x.question, x.answer]),
           [["question-one", "使用測試環境 A\n保留原始資料。"], ["question-two", "保留 report.pdf"]]);
         const shape = await s.page.evaluate(() => ({overflow: document.documentElement.scrollWidth > innerWidth}));
@@ -333,6 +339,62 @@ async function check(name, run) {
         await second.locator("button").click();
         await until(async () => await second.count() === 0, "concurrent answer conflict did not refresh");
         assert.equal(s.fixture.answers.length, 1, "already answered question was not submitted twice");
+        await s.finish();
+      });
+      await check("answered-decisions-readable-and-carried-into-handoff-" + width, async () => {
+        const s = await scenario(browser, {width}), item = s.fixture.rows[0];
+        const answer = "  使用測試環境 A\n保留原始資料 https://decisions.test/report 。<script>window.__historyInjected=true</script>";
+        item.pending_questions = []; item.unanswered_operator_questions = 0; item.state = "ready";
+        item.answered_questions = [
+          {id: "decision-a", question: "哪個環境與檔案要保留？", answer, created: now - 30, answered_at: now - 10},
+          {id: "decision-b", question: "發佈時間？", answer: "今天下午三點。", created: now - 60, answered_at: now - 20}
+        ];
+        s.fixture.canWrite = false;
+        await s.start(); await s.openTask("questions-a");
+        const history = s.page.locator("#answered-questions"), summary = history.locator(":scope > summary");
+        assert.equal(await summary.innerText(), "已回覆 2");
+        assert.equal(await history.evaluate(e => e.open), false, "history begins collapsed");
+        assert.equal(await s.page.locator(".question-reply").count(), 0, "read-only history exposes no reply form");
+        await summary.click();
+        const text = history.locator('[data-question-id="decision-a"] .answer-text');
+        assert.equal(await text.textContent(), answer);
+        assert.equal(await history.locator("script").count(), 0);
+        assert.equal(await s.page.evaluate(() => window.__historyInjected), undefined);
+        assert.deepEqual(await text.locator("a").evaluateAll(xs => xs.map(a => [a.href, a.target, a.rel])),
+          [["https://decisions.test/report", "_blank", "noopener"]]);
+        assert.equal(await history.locator('[data-question-id="decision-a"] time').getAttribute("datetime"),
+          new Date((now - 10) * 1000).toISOString());
+        await text.evaluate(e => {
+          window.__answerNode = e;
+          const range = document.createRange(); range.selectNodeContents(e);
+          const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
+        });
+        const before = s.calls.length;
+        await s.page.evaluate(() => document.getElementById("refresh").click());
+        await until(() => s.calls.slice(before).some(c => c.path.endsWith("/tasks/questions-a") && c.completed),
+          "history detail refresh did not complete");
+        await s.idle();
+        assert.equal(await history.evaluate(e => e.open), true, "refresh preserves expanded history");
+        assert.equal(await text.evaluate(e => e === window.__answerNode), true, "refresh preserves answer DOM");
+        assert.equal(await s.page.evaluate(() => getSelection().toString()), answer, "refresh preserves selected answer");
+        await s.page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+          configurable: true, value: {writeText: async text => { window.__copiedText = text; }}
+        }));
+        for (const id of ["copy-summary", "copy-prompt"]) {
+          await s.page.locator("#" + id).click();
+          await until(() => s.page.evaluate(() => window.__copiedText?.includes("近期已回覆")), "copy must include decisions");
+          const copied = await s.page.evaluate(() => window.__copiedText);
+          assert.ok(copied.includes(answer), "copied decision keeps the full answer");
+          assert.ok(copied.includes("哪個環境與檔案要保留？"));
+          assert.ok(copied.includes("回覆時間："));
+          await s.page.evaluate(() => { window.__copiedText = ""; });
+        }
+        await s.page.reload(); await s.idle();
+        await s.page.locator("#answered-questions > summary").waitFor({state: "visible"});
+        assert.equal(await s.page.locator("#answered-questions").evaluate(e => e.open), false);
+        await s.page.locator("#answered-questions > summary").click();
+        assert.equal(await s.page.locator('#answered-questions [data-question-id="decision-a"] .answer-text').textContent(), answer);
+        assert.equal(await s.page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         await s.finish();
       });
       await check("summary-links-safe-navigation-" + width, async () => {
@@ -640,6 +702,7 @@ async function check(name, run) {
       await s.page.locator("#login").click(); await s.idle(); await s.openTask("questions-a");
       assert.match(await s.page.locator("#detail h2").innerText(), /account-b/);
       assert.deepEqual(await s.page.locator(".question-reply textarea").evaluateAll(xs => xs.map(x => x.value)), ["", ""]);
+      assert.equal(await s.page.locator("#answered-questions").count(), 0, "account A history must not appear in B");
       assert.equal(s.fixture.answers.length, 1); assert.equal(s.fixture.answers[0].owner, "account-a");
       assert.equal(s.fixture.rows.find(t => t.id === "questions-a" && t.owner === "account-b").pending_questions.length, 2);
       await s.finish();

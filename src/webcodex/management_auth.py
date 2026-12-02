@@ -30,7 +30,7 @@ def hash_password(password: str, salt: bytes | None = None) -> str:
 class ManagementAuth:
     def __init__(self, config):
         self.config = config
-        self.sessions: dict[str, float] = {}
+        self.sessions: dict[str, tuple[str, float]] = {}
         self.attempts: dict[str, list[float]] = {}
 
     def cookie(self, scope) -> str:
@@ -42,9 +42,12 @@ class ManagementAuth:
             return ""
 
     def owner(self, scope) -> str | None:
-        login = self.config.management_login
-        if login and self.sessions.get(self.cookie(scope), 0) > time.time():
-            return login.client_id
+        session = self.sessions.get(self.cookie(scope))
+        if session is not None:
+            owner, expiry = session
+            client = self.config.clients.get(owner)
+            if expiry > time.time() and client is not None and "read" in client.permissions:
+                return owner
         return None
 
     def allowed_origin(self, origin: str) -> bool:
@@ -59,22 +62,22 @@ class ManagementAuth:
             {
                 "authenticated": self.owner(request.scope) is not None,
                 "password_enabled": self.config.management_login is not None,
+                "token_login_enabled": self.config.management_login is None,
             }
         )
 
     async def login(self, request):
         login = self.config.management_login
-        if login is None:
-            return self.response({"error": "尚未設定密碼登入"}, 404)
         if len(await request.body()) > 4096:
             return self.response({"error": "登入資料過長"}, 400)
-        body = await request.json()
-        username = body.get("username") if isinstance(body, dict) else None
-        password = body.get("password") if isinstance(body, dict) else None
-        if not isinstance(username, str) or not 1 <= len(username) <= 128:
-            return self.response({"error": "請輸入帳號"}, 400)
-        if not isinstance(password, str) or not 1 <= len(password) <= 1024:
-            return self.response({"error": "請輸入密碼"}, 400)
+        if login is not None:
+            body = await request.json()
+            username = body.get("username") if isinstance(body, dict) else None
+            password = body.get("password") if isinstance(body, dict) else None
+            if not isinstance(username, str) or not 1 <= len(username) <= 128:
+                return self.response({"error": "請輸入帳號"}, 400)
+            if not isinstance(password, str) or not 1 <= len(password) <= 1024:
+                return self.response({"error": "請輸入密碼"}, 400)
         now = time.time()
         self.attempts = {
             host: [stamp for stamp in stamps if stamp > now - 60]
@@ -88,21 +91,38 @@ class ManagementAuth:
             response.headers["Retry-After"] = "60"
             return response
         self.attempts[host] = [*attempts, now]
-        salt = bytes.fromhex(login.password_hash.split("$")[1])
-        candidate = await asyncio.to_thread(hash_password, password, salt)
-        valid_password = hmac.compare_digest(candidate, login.password_hash)
-        valid_username = hmac.compare_digest(
-            username.encode(), (login.username or login.client_id).encode()
-        )
-        if not valid_password or not valid_username:
-            return self.response({"error": "帳號或密碼不正確"}, 401)
+        if login is not None:
+            salt = bytes.fromhex(login.password_hash.split("$")[1])
+            candidate = await asyncio.to_thread(hash_password, password, salt)
+            valid_password = hmac.compare_digest(candidate, login.password_hash)
+            valid_username = hmac.compare_digest(
+                username.encode(), (login.username or login.client_id).encode()
+            )
+            if not valid_password or not valid_username:
+                return self.response({"error": "帳號或密碼不正確"}, 401)
+            owner = login.client_id
+        else:
+            header = request.headers.get("Authorization", "")
+            supplied_token = header[7:] if header.startswith("Bearer ") else ""
+            owner = next(
+                (
+                    name
+                    for name, client in self.config.clients.items()
+                    if hmac.compare_digest(client.token.encode(), supplied_token.encode())
+                ),
+                None,
+            )
+            if owner is None:
+                return self.response({"error": "用戶端 Token 不正確"}, 401)
+            if "read" not in self.config.clients[owner].permissions:
+                return self.response({"error": "此 Token 沒有讀取權限"}, 403)
         self.attempts.pop(host, None)
-        self.sessions = {key: expiry for key, expiry in self.sessions.items() if expiry > now}
+        self.sessions = {key: session for key, session in self.sessions.items() if session[1] > now}
         self.sessions.pop(self.cookie(request.scope), None)
         if len(self.sessions) >= 128:
             self.sessions.pop(next(iter(self.sessions)))
         token = secrets.token_urlsafe(32)
-        self.sessions[token] = now + SESSION_SECONDS
+        self.sessions[token] = (owner, now + SESSION_SECONDS)
         response = self.response({"authenticated": True})
         response.set_cookie(
             COOKIE,

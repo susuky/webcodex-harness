@@ -121,6 +121,35 @@ def add_question(app, question_id="question-one", *, task=None, answer=None):
         )
 
 
+def add_answered_question(
+    app,
+    question_id,
+    *,
+    task=None,
+    question="Which version should be used?",
+    answer="Use v2",
+    created=10.0,
+    answered_at=20.0,
+):
+    task_id = (task or app.task)["id"]
+    with app.service.store.db:
+        app.service.store.db.execute(
+            "INSERT INTO questions(id,task_id,question,answer,created) VALUES (?,?,?,?,?)",
+            (question_id, task_id, question, answer, created),
+        )
+        app.service.store.db.execute(
+            "INSERT INTO events(task_id,kind,data,created) VALUES (?,?,?,?)",
+            (task_id, "question.answered", json.dumps({"question_id": question_id}), answered_at),
+        )
+    return {
+        "id": question_id,
+        "question": question,
+        "answer": answer,
+        "created": created,
+        "answered_at": answered_at,
+    }
+
+
 def path(task_id, question_id="question-one", *, source=None):
     prefix = "/api/manage/" + (f"sources/{source}/" if source else "")
     return f"{prefix}tasks/{task_id}/questions/{question_id}/answer"
@@ -178,6 +207,12 @@ async def test_answer_changes_only_the_selected_question(portal, source):
     detail = (await portal.client.get("/api/manage/tasks/" + portal.task["id"])).json()
     assert [q["id"] for q in detail["pending_questions"]] == ["question-two"]
     assert detail["unanswered_operator_questions"] == 1
+    question = store.one("SELECT id,question,answer,created FROM questions WHERE id='question-one'")
+    answer_event = store.one(
+        "SELECT created FROM events WHERE task_id=? AND kind='question.answered'",
+        (portal.task["id"],),
+    )
+    assert detail["answered_questions"] == [{**question, "answered_at": answer_event["created"]}]
     again = await portal.client.post(
         path(portal.task["id"], source=source), json={"answer": "Replace"}
     )
@@ -260,6 +295,7 @@ async def test_detail_capability_matches_current_permissions_and_task_state(
     portal, writable, state
 ):
     add_question(portal)
+    answered = add_answered_question(portal, "completed-question")
     if not writable:
         portal.config.clients[portal.owner].permissions.remove("write")
     with portal.service.store.db:
@@ -270,6 +306,7 @@ async def test_detail_capability_matches_current_permissions_and_task_state(
     for prefix in ("/api/manage/tasks/", "/api/manage/sources/local/tasks/"):
         detail = (await portal.client.get(prefix + portal.task["id"])).json()
         assert detail["can_answer_questions"] is (writable and state == "active")
+        assert detail["answered_questions"] == [answered]
     if writable and state == "active":
         portal.config.clients[portal.owner].permissions.remove("write")
     response = await portal.client.post(path(portal.task["id"]), json={"answer": "v2"})
@@ -323,7 +360,7 @@ async def test_answer_uses_management_cookie_and_origin_without_admin_access(por
                 forbidden, json={"answer": "v2"}, headers={"Cookie": f"{COOKIE}={secret}"}
             )
             assert response.status_code == 401
-        portal.app.state.management_auth.sessions[secret] = time.time() - 1
+        portal.app.state.management_auth.sessions[secret] = (portal.owner, time.time() - 1)
         expired = await browser.post(
             path(portal.task["id"], "question-two"),
             json={"answer": "v2"},
@@ -370,6 +407,18 @@ async def test_remote_answer_uses_the_fixed_route_and_source_client(portal, remo
             "body": {"answer": "Use v2"},
         },
     ]
+    answered_detail = (await portal.client.get(detail_path)).json()
+    question = remote.service.store.one(
+        "SELECT id,question,answer,created FROM questions WHERE id='question-one'"
+    )
+    answer_event = remote.service.store.one(
+        "SELECT created FROM events WHERE task_id=? AND kind='question.answered'",
+        (remote.task["id"],),
+    )
+    assert answered_detail["answered_questions"] == [
+        {**question, "answered_at": answer_event["created"]}
+    ]
+    assert [item["id"] for item in answered_detail["pending_questions"]] == ["question-two"]
 
 
 @pytest.mark.parametrize("capability", [None, False, "true", 1])
@@ -436,3 +485,79 @@ async def test_remote_answer_requires_confirmation_for_the_same_question(portal,
         path(remote.task["id"], source="remote"), json={"answer": "v2"}
     )
     assert response.status_code == 502
+
+
+async def test_empty_answered_questions_are_explicit_in_detail_only(portal):
+    for prefix in ("/api/manage/tasks/", "/api/manage/sources/local/tasks/"):
+        response = await portal.client.get(prefix + portal.task["id"])
+        assert response.status_code == 200
+        assert response.json()["answered_questions"] == []
+    for endpoint in (
+        "/api/manage/state?catalog=1",
+        "/api/manage/sources/local/state?state=all&window=60",
+    ):
+        response = await portal.client.get(endpoint)
+        assert response.status_code == 200
+        assert "answered_questions" not in response.json()["tasks"][0]
+
+
+async def test_answered_questions_show_the_latest_thirty_without_removing_saved_answers(portal):
+    expected = [
+        add_answered_question(
+            portal,
+            f"decision-{index:02}",
+            question=f"Which version for step {index}?",
+            answer=f"Use v{index}\n保留原始結果",
+            created=1000.0 + index,
+            answered_at=2000.0 + index,
+        )
+        for index in range(35)
+    ]
+    add_question(portal, "pending-decision")
+    store = portal.service.store
+    other_task = store.create_task(portal.owner, "local/project", "Another task")
+    other_owner = store.create_task("other", "local/project", "Another owner")
+    add_answered_question(portal, "other-task-answer", task=other_task, answered_at=3000.0)
+    add_answered_question(portal, "other-owner-answer", task=other_owner, answered_at=4000.0)
+    for prefix in ("/api/manage/tasks/", "/api/manage/sources/local/tasks/"):
+        response = await portal.client.get(prefix + portal.task["id"])
+        assert response.status_code == 200
+        detail = response.json()
+        assert detail["answered_questions"] == list(reversed(expected))[:30]
+        assert [item["id"] for item in detail["pending_questions"]] == ["pending-decision"]
+    assert (
+        store.one(
+            "SELECT count(*) AS count FROM questions WHERE task_id=? AND answer IS NOT NULL",
+            (portal.task["id"],),
+        )["count"]
+        == 35
+    )
+    assert (
+        store.one("SELECT answer FROM questions WHERE id='decision-00'")["answer"]
+        == expected[0]["answer"]
+    )
+    for endpoint in (
+        "/api/manage/state?catalog=1",
+        "/api/manage/sources/local/state?state=all&window=60",
+    ):
+        data = (await portal.client.get(endpoint)).json()
+        assert all("answered_questions" not in task for task in data["tasks"])
+
+
+@pytest.mark.parametrize(
+    ("denied_scope", "expected_status"),
+    [("other-owner", 404), ("removed-project", 404), ("removed-read", 400)],
+)
+async def test_answered_questions_use_the_task_read_scope(portal, denied_scope, expected_status):
+    task = portal.task
+    if denied_scope == "other-owner":
+        task = portal.service.store.create_task("other", "local/project", "Private decision")
+    add_answered_question(portal, "private-decision", task=task, answer="Private selected version")
+    if denied_scope == "removed-project":
+        portal.config.clients[portal.owner].projects.clear()
+    elif denied_scope == "removed-read":
+        portal.config.clients[portal.owner].permissions.remove("read")
+    response = await portal.client.get("/api/manage/sources/local/tasks/" + task["id"])
+    assert response.status_code == expected_status
+    assert "Private selected version" not in response.text
+    assert "answered_questions" not in response.json()

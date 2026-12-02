@@ -1538,9 +1538,11 @@ class Sources:
                 else (
                     f"請使用「{self.label(owner, source_id)}」的 WebCodex 連線，在此對話接續原任務 {task_id}"
                     f"（{detail['runner']}/{detail['project']}）。\n"
-                    f'直接呼叫 task_takeover(task_id="{task_id}") 取得進度與交接資料，'
-                    "依回傳的 next_action 顯示任務卡片。"
-                    "沿用原 task_id、job_id 與 process_id，取得既有命令的最新狀態與輸出後繼續原工作。"
+                    f'先呼叫 task_get(task_id="{task_id}") 讀取目前進度與交接資料，'
+                    "沿用原 task_id、job_id 與 process_id，觀察既有命令的狀態與輸出。"
+                    "保留現有控制者與執行工作。"
+                    f'只有使用者明確要求轉移控制權時，才呼叫 task_takeover(task_id="{task_id}")，'
+                    "再依回傳的 next_action 顯示任務卡片並接續工作。"
                 )
             )
             return self.response(
