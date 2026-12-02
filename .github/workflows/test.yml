@@ -56,7 +56,15 @@ jobs:
       - name: Verify management page in Chromium
         env:
           NODE_PATH: '${{ runner.temp }}/webcodex-browser/node_modules'
-        run: node tests/management.browser.cjs
+        shell: bash
+        run: |
+          node tests/management.browser.cjs
+          node tests/management_navigation.browser.cjs
+          node tests/management_accounts.browser.cjs
+          node tests/management_dashboard.browser.cjs
+          node tests/management_reliability.browser.cjs
+          node tests/management_compact.browser.cjs
+          node tests/management_workflow.browser.cjs
       - run: uv run webcodex doctor
       - run: cargo --version
       - run: rg --version

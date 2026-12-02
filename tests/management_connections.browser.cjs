@@ -12,7 +12,7 @@ async function verifyConnections(browser,root,output,checks,errors,measurements,
     await page.clock.install({time:new Date(now*1000)});
     await page.route("http://connections.test/**",route=>{
       const request=route.request(),url=new URL(request.url());
-      if(url.pathname==="/manage")return route.fulfill({contentType:"text/html; charset=utf-8",body:fs.readFileSync(path.join(root,"src/webcodex/management.html"))});
+      if(url.pathname==="/manage")return route.fulfill({contentType:"text/html; charset=utf-8",body:fs.readFileSync(process.env.WEBCODEX_TEST_HTML||path.join(root,"src/webcodex/management.html"))});
       if(url.pathname.endsWith("/session"))return route.fulfill({json:{authenticated:true,password_enabled:true}});
       if(url.pathname.endsWith("/sources"))return route.fulfill({json:{sources:[{id:"windows",label:"Windows",runner_labels:{wsl:"Windows · WSL"}}]}});
       if(url.pathname==="/api/manage/connections"){
@@ -32,11 +32,12 @@ async function verifyConnections(browser,root,output,checks,errors,measurements,
       const initial=await dimensions();assert.equal(initial.root,"14.4px");assert.equal(initial.task.padding,"10.8px 14.4px");assert.equal(initial.overflow,false);
       await page.screenshot({path:path.join(output,"connections-"+(baseline?"before":"after")+"-"+name+".png"),fullPage:width===390});
       if(baseline){measurements.connections.push({name,initial});continue;}
-      assert.equal(initial.layout["#sources"].width,initial.layout["#filters"].width,"connection control preserves the full source row width");
-      assert.ok(Math.abs(initial.layout["#filters"].y-initial.layout["#sources"].y-initial.layout["#sources"].height-10.8)<.05,"collapsed history preserves the source-to-filter gap");
+      assert.equal(await page.locator("#sources").isVisible(),false,"source details stay in the closed connection panel");
+      assert.ok(initial.layout["#work"].y<=165,"compact header leaves the first screen for tasks");
+      assert.ok(initial.layout["#filters"].y>=initial.layout[".app-header"].y+initial.layout[".app-header"].height,"task controls follow the header");
       assert.equal(await page.locator(".app-header #connection-toggle").count(),1);
       assert.equal(connectionReads,0,"collapsed history does not fetch source diagnostics");await refresh();assert.equal(connectionReads,0);
-      const toggle=page.locator("#connection-toggle");await toggle.focus();await page.keyboard.press("Enter");assert.equal(await toggle.getAttribute("aria-expanded"),"true");await page.getByText("沒有連線異常紀錄",{exact:true}).waitFor();
+      const toggle=page.locator("#connection-toggle");await toggle.focus();await page.keyboard.press("Enter");assert.equal(await toggle.getAttribute("aria-expanded"),"true");assert.equal(await page.locator("#sources").isVisible(),true,"source connections are visible in the expanded panel");await page.getByText("沒有連線異常紀錄",{exact:true}).waitFor();
       incidents=[{id:"source-timeout",component:"source",source_id:"windows",runner_id:null,reason:"source_read_timeout",state:"active",started_at:now-45,last_seen_at:now, recovered_at:null,details:{operation:"state",timeout_seconds:10,url:"https://secret.example/?token=fixture-secret",error:"Bearer fixture-secret"}}];sourceOnline=false;
       await refresh();await page.locator("#connection-list .connection-reason").filter({hasText:"來源回應逾時"}).waitFor();assert.match(await page.locator("#connection-list").innerText(),/連線異常/);assert.doesNotMatch(await page.locator("#connection-list").innerText(),/fixture-secret|secret\.example/);
       incidents[0]={...incidents[0],state:"changed",closed_at:now-20,end_reason:"diagnostic_changed"};incidents.push({...incidents[0],id:"source-protocol",state:"active",reason:"source_invalid_response",started_at:now-20,closed_at:null,end_reason:null,details:{operation:"state"}});sourceError="來源回傳了無效資料";await refresh();
