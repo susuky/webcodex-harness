@@ -105,14 +105,14 @@ async function scenario(browser, {width = 1400, accounts = false} = {}) {
   const fixture = {
     rows: accounts ? ["account-a", "account-b"].flatMap(owner =>
       copy(data).map(t => ({...t, owner, title: owner + " " + t.title}))) : data,
-    owner: "account-a", authenticated: true, offline: new Set()
+    owner: "account-a", authenticated: true, offline: new Set(), canWrite: true, answers: [], answerFailures: new Map()
   };
   await page.route("**/*", async route => {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
     if (url.origin !== ORIGIN) return route.abort("blockedbyclient");
     if (p === "/manage") return route.fulfill({contentType: "text/html; charset=utf-8", body: html});
     const call = {path: p, method: request.method(), owner: fixture.owner,
-      query: Object.fromEntries(url.searchParams), completed: false};
+      query: Object.fromEntries(url.searchParams), body: request.postDataJSON(), completed: false};
     calls.push(call);
     const answer = async (body, status = 200) => {
       const held = holds.find(entry => !entry.used && entry.predicate(call));
@@ -129,13 +129,30 @@ async function scenario(browser, {width = 1400, accounts = false} = {}) {
     }
     if (!fixture.authenticated) return answer({error: "Synthetic session expired"}, 401);
     if (p.endsWith("/sources")) return answer({
-      sources: [{id: "local", label: "ll1", runner_labels: {}, can_update_tasks: true}],
+      sources: [{id: "local", label: "ll1", runner_labels: {}, can_update_tasks: fixture.canWrite}],
       preference_scope: fixture.owner
     });
     if (p.endsWith("/connections")) return answer({incidents: [], sources: [], observed_at: Date.now() / 1000});
     if (p.endsWith("/refresh")) return answer({updates: [], observed_at: Date.now() / 1000});
     const pool = copy(fixture.rows.filter(t => !t.owner || t.owner === fixture.owner));
     if (fixture.offline.has("local")) return answer({error: "合成來源離線"}, 503);
+    const reply = /\/tasks\/([^/]+)\/questions\/([^/]+)\/answer$/.exec(p);
+    if (reply && request.method() === "POST") {
+      const item = fixture.rows.find(t => t.id === decodeURIComponent(reply[1]) && (!t.owner || t.owner === fixture.owner));
+      const questionId = decodeURIComponent(reply[2]), failure = fixture.answerFailures.get(questionId);
+      if (failure) return answer({error: failure.message}, failure.status);
+      if (!item || !item.pending_questions.some(q => q.id === questionId)) return answer({error: "問題已收到回覆"}, 409);
+      if (!fixture.canWrite || !item.can_answer_questions) return answer({error: "沒有回覆權限"}, 403);
+      const text = call.body?.answer;
+      if (typeof text !== "string" || !text.trim() || text.length > 16000) return answer({error: "請輸入有效回覆"}, 400);
+      item.pending_questions = item.pending_questions.filter(q => q.id !== questionId);
+      item.unanswered_operator_questions = item.pending_questions.length;
+      if (!item.pending_questions.length && item.state === "waiting_operator") item.state = "ready";
+      item.liveness.observed_at = Date.now() / 1000;
+      fixture.answers.push({owner: fixture.owner, task: item.id, question: questionId, answer: text});
+      return answer({task_id: item.id, question_id: questionId, answered: true,
+        remaining_questions: item.pending_questions.length, answered_at: Date.now() / 1000});
+    }
     if (p.endsWith("/state")) {
       const q = (url.searchParams.get("q") || "").trim().toLowerCase();
       const state = url.searchParams.get("state") || "unfinished", archived = url.searchParams.get("archived") || "active";
@@ -202,7 +219,7 @@ async function scenario(browser, {width = 1400, accounts = false} = {}) {
     assert.deepEqual(errors, [], "page runtime errors");
     assert.ok(network.every(url => url.startsWith(ORIGIN + "/") || url.startsWith("data:")), "all requests remain synthetic");
     assert.ok(calls.filter(c => c.method !== "GET").every(c => c.method === "POST" &&
-      (c.path.endsWith("/refresh") || ["/api/manage/login", "/api/manage/logout"].includes(c.path))),
+      (c.path.endsWith("/refresh") || /\/questions\/[^/]+\/answer$/.test(c.path) || ["/api/manage/login", "/api/manage/logout"].includes(c.path))),
       "workflow tests never mutate task execution");
     await context.close(); current = null;
   };
@@ -229,6 +246,95 @@ async function check(name, run) {
   });
   try {
     for (const width of [1400, 390]) {
+      await check("question-reply-submit-and-next-" + width, async () => {
+        const s = await scenario(browser, {width});
+        s.fixture.rows[0].can_answer_questions = true;
+        await s.start(); await s.openAttention(); await s.openTask("questions-a");
+        const form = id => s.page.locator('form.question-reply[data-question-id="' + id + '"]');
+        const first = form("question-one"), input = first.locator("textarea");
+        assert.equal(await s.page.locator(".question-reply").count(), 2);
+        assert.equal(await input.getAttribute("maxlength"), "16000");
+        assert.equal(await first.locator("button").isDisabled(), true);
+        await input.fill("   "); assert.equal(await first.locator("button").isDisabled(), true);
+        await input.fill("使用測試環境 A\n保留原始資料。");
+        await input.evaluate(e => { window.__replyInput = e; e.focus(); e.setSelectionRange(2, 5); });
+        const before = s.calls.length; await s.page.evaluate(() => document.getElementById("refresh").click());
+        await until(() => s.calls.slice(before).some(c => c.path.endsWith("/state") && c.completed), "draft refresh incomplete");
+        await s.idle();
+        assert.deepEqual(await input.evaluate(e => ({same: e === window.__replyInput, focus: e === document.activeElement,
+          text: e.value, start: e.selectionStart, end: e.selectionEnd})),
+          {same: true, focus: true, text: "使用測試環境 A\n保留原始資料。", start: 2, end: 5});
+        assert.equal(await s.page.evaluate(() => Object.values(localStorage).some(v => v.includes("保留原始資料"))), false);
+        await s.page.screenshot({path: path.join(output, "question-reply-" + width + ".png")});
+        const held = s.hold(c => c.path.endsWith("/questions/question-one/answer"));
+        await first.locator("button").click(); await until(() => held.used, "answer request not sent");
+        assert.equal(await s.page.locator(".question-reply button:disabled").count(), 2);
+        await first.evaluate(form => form.requestSubmit());
+        assert.equal(s.calls.filter(c => c.path.endsWith("/questions/question-one/answer")).length, 1);
+        held.release();
+        await until(async () => await first.count() === 0, "answered question stays visible");
+        await until(async () => await form("question-two").locator("button").isDisabled(), "empty second answer remains disabled");
+        assert.equal(s.fixture.answers.length, 1);
+        await form("question-two").locator("textarea").fill("保留 report.pdf");
+        await form("question-two").locator("button").click();
+        await until(async () => await s.page.locator(".question-reply").count() === 0, "all answered forms should disappear");
+        await s.idle();
+        assert.match(await s.page.locator("#detail h2").innerText(), /questions-a/);
+        assert.match(await s.page.locator("#detail .status").innerText(), /無執行工作/);
+        assert.equal(await s.page.locator('.task[data-task="questions-a"]').count(), 0);
+        assert.equal(await s.page.locator('.task[data-task="approval-b"]').count(), 1);
+        assert.equal(await s.page.locator("#attention-shortcut").innerText(), "待處理 1");
+        assert.deepEqual(s.fixture.answers.map(x => [x.question, x.answer]),
+          [["question-one", "使用測試環境 A\n保留原始資料。"], ["question-two", "保留 report.pdf"]]);
+        const shape = await s.page.evaluate(() => ({overflow: document.documentElement.scrollWidth > innerWidth}));
+        assert.equal(shape.overflow, false);
+        await s.finish();
+      });
+      await check("question-reply-retry-keeps-draft-" + width, async () => {
+        const s = await scenario(browser, {width}); s.fixture.rows[0].can_answer_questions = true;
+        s.fixture.answerFailures.set("question-one", {status: 503, message: "來源暫時離線，請重試"});
+        await s.start(); await s.openTask("questions-a");
+        const first = () => s.page.locator('form[data-question-id="question-one"]');
+        const draft = '  保留 <report> 與 "original" 資料。\n';
+        await first().locator("textarea").fill(draft); await first().locator("button").click();
+        await first().getByRole("alert").filter({hasText: "來源暫時離線"}).waitFor();
+        assert.equal(await first().locator("textarea").inputValue(), draft);
+        assert.equal(await first().locator("button").isEnabled(), true);
+        assert.equal(s.fixture.answers.length, 0);
+        await s.back(); await s.openTask("logs-c"); await s.back(); await s.openTask("questions-a");
+        assert.equal(await first().locator("textarea").inputValue(), draft);
+        s.fixture.answerFailures.clear(); await first().locator("button").click();
+        await until(async () => await first().count() === 0, "retry did not complete");
+        assert.equal(s.fixture.answers[0].answer, draft);
+        const second = s.page.locator('form[data-question-id="question-two"]');
+        await second.locator("textarea").fill("保留成果");
+        const held = s.hold(c => c.path.endsWith("/questions/question-two/answer"));
+        await second.locator("button").click(); await until(() => held.used, "held second answer not sent");
+        await s.back(); await s.openTask("logs-c"); held.release();
+        await until(() => held.call.completed, "held answer not released"); await s.idle();
+        assert.match(await s.page.locator("#detail h2").innerText(), /logs-c/);
+        assert.equal(s.fixture.answers.length, 2); await s.finish();
+      });
+      await check("question-reply-late-detail-and-conflict-" + width, async () => {
+        const s = await scenario(browser, {width}); s.fixture.rows[0].can_answer_questions = true;
+        await s.start(); await s.openTask("questions-a");
+        const first = s.page.locator('form[data-question-id="question-one"]');
+        await first.locator("textarea").fill("環境 A");
+        const old = s.hold(c => c.path.endsWith("/tasks/questions-a"));
+        await s.page.locator("#refresh").click(); await until(() => old.used, "old detail was not held");
+        await first.locator("button").click();
+        await until(async () => await first.count() === 0, "answer did not clear question");
+        old.release(); await until(() => old.call.completed, "old detail remained held"); await s.idle();
+        assert.equal(await first.count(), 0, "old detail cannot restore answered question");
+        const second = s.page.locator('form[data-question-id="question-two"]');
+        await second.locator("textarea").fill("這份草稿尚未送出");
+        const t = s.fixture.rows[0]; t.pending_questions = []; t.unanswered_operator_questions = 0; t.state = "ready";
+        t.liveness.observed_at = Date.now() / 1000;
+        await second.locator("button").click();
+        await until(async () => await second.count() === 0, "concurrent answer conflict did not refresh");
+        assert.equal(s.fixture.answers.length, 1, "already answered question was not submitted twice");
+        await s.finish();
+      });
       await check("summary-links-safe-navigation-" + width, async () => {
         const s = await scenario(browser, {width});
         const origin = "https://summary-links.test", plainHttp = "http://summary-links.test/plain";
@@ -483,6 +589,59 @@ async function check(name, run) {
       await until(async () => (await s.events()).length === 3, "account B must not inherit account A read markers");
       await signIn("account-a");
       await until(async () => (await s.events()).length === 0, "account A read markers should survive return");
+      await s.finish();
+    });
+    await check("question-reply-preserves-newer-pending-question", async () => {
+      const s = await scenario(browser);
+      const t = s.fixture.rows[0]; s.fixture.rows = [t];
+      t.can_answer_questions = true; t.pending_questions = t.pending_questions.slice(0, 1); t.unanswered_operator_questions = 1;
+      await s.start(); await s.openAttention(); await s.openTask("questions-a");
+      const first = s.page.locator('form[data-question-id="question-one"]');
+      await first.locator("textarea").fill("環境 A");
+      const held = s.hold(c => c.path.endsWith("/questions/question-one/answer"));
+      await first.locator("button").click(); await until(() => held.used, "answer response not held");
+      t.pending_questions = [{id: "question-newer", question: "新問題：成果存在哪裡？", created: Date.now() / 1000}];
+      t.unanswered_operator_questions = 1; t.state = "waiting_operator"; t.liveness.observed_at = Date.now() / 1000 + 0.01;
+      await s.refresh();
+      await s.page.locator('form[data-question-id="question-newer"]').waitFor();
+      s.fixture.offline.add("local"); held.release();
+      await until(() => held.call.completed, "answer response not released");
+      await s.page.locator("#detail .offline:not([hidden])").first().waitFor();
+      await s.idle();
+      assert.equal(await s.page.locator('form[data-question-id="question-newer"]').count(), 1,
+        "newer pending question survives an older answer response and failed refresh");
+      assert.match(await s.page.locator("#attention-shortcut").innerText(), /^待處理 1/);
+      assert.equal(await s.page.locator('.task[data-task="questions-a"]').count(), 1);
+      assert.match(await s.page.locator("#detail .status").innerText(), /等待回覆/);
+      assert.equal(s.fixture.answers.length, 1); await s.finish();
+    });
+    await check("question-reply-capability-fallback", async () => {
+      const s = await scenario(browser); await s.start(); await s.openTask("questions-a");
+      assert.equal(await s.page.locator(".question-reply").count(), 0, "older source without capability keeps fallback");
+      assert.equal(await s.page.locator("#copy-prompt").innerText(), "複製回覆指令");
+      s.fixture.rows[0].can_answer_questions = true; s.fixture.canWrite = false;
+      await s.page.reload(); await s.idle();
+      assert.equal(await s.page.locator(".question-reply").count(), 0, "read-only source has no answer form");
+      assert.equal(s.fixture.answers.length, 0); await s.finish();
+    });
+    await check("question-reply-account-isolation", async () => {
+      const s = await scenario(browser, {accounts: true});
+      for (const row of s.fixture.rows) if (row.id === "questions-a") row.can_answer_questions = true;
+      await s.start(); await s.openTask("questions-a");
+      await s.page.locator('form[data-question-id="question-one"] textarea').fill("Account A 未送出草稿");
+      const second = s.page.locator('form[data-question-id="question-two"]');
+      await second.locator("textarea").fill("Account A 已送出答案");
+      const held = s.hold(c => c.path.endsWith("/questions/question-two/answer"));
+      await second.locator("button").click(); await until(() => held.used, "account A answer not held");
+      await s.page.locator("#logout").click(); await s.page.locator("#auth").waitFor({state: "visible"});
+      held.release(); await until(() => held.call.completed, "account A response not released");
+      await s.page.locator("#username").fill("account-b");
+      await s.page.locator("#credential").fill("synthetic-password");
+      await s.page.locator("#login").click(); await s.idle(); await s.openTask("questions-a");
+      assert.match(await s.page.locator("#detail h2").innerText(), /account-b/);
+      assert.deepEqual(await s.page.locator(".question-reply textarea").evaluateAll(xs => xs.map(x => x.value)), ["", ""]);
+      assert.equal(s.fixture.answers.length, 1); assert.equal(s.fixture.answers[0].owner, "account-a");
+      assert.equal(s.fixture.rows.find(t => t.id === "questions-a" && t.owner === "account-b").pending_questions.length, 2);
       await s.finish();
     });
     await check("background-notifications-poll-only-after-opt-in", async () => {

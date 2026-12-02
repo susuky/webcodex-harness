@@ -398,6 +398,13 @@
   .attention-event span { overflow-wrap:anywhere; }
   #task-attention { margin-block:.75rem; padding:.625rem .75rem; border-inline-start:3px solid var(--attention); background:var(--attention-bg); border-radius:.25rem; font-size:.875rem; }
   #task-attention p + p { margin-block-start:.375rem; }
+  .question-reply { display:grid; gap:.5rem; }
+  .question-reply + .question-reply { margin-block-start:.875rem; padding-block-start:.875rem; border-block-start:1px solid var(--line); }
+  .question-reply label { font-weight:600; overflow-wrap:anywhere; }
+  .question-reply textarea { box-sizing:border-box; inline-size:100%; min-block-size:4.5rem; padding:.5rem; border:1px solid var(--control-line); border-radius:var(--radius); background:var(--panel); color:var(--text); font:inherit; resize:vertical; }
+  .question-reply textarea:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+  .reply-actions { display:flex; align-items:center; gap:.5rem; }
+  .reply-error { font-size:.8125rem; }
   .status-context { margin-block:.5rem; font-size:.8125rem; color:var(--muted); }
   .log-tools { position:sticky; inset-block-start:0; z-index:2; background:var(--panel); padding-block:.375rem; display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin-block:.5rem; }
   .log-tools label { flex:1 1 12rem; min-inline-size:0; }
@@ -444,6 +451,12 @@
     #workspace-view { inline-size:6.75rem; }
     #attention-tools label { min-block-size:44px; }
     #attention-mark-read { min-block-size:44px; }
+    #dashboard.has-selection #detail { padding:.75rem; }
+    .overview { grid-template-columns:repeat(2,minmax(0,1fr)); gap:.5rem .75rem; margin-block:.625rem; }
+    .detail-actions { margin-block:.625rem; padding-block-end:.625rem; }
+    .detail-actions > :is(.status-action,#archive-task) { flex-basis:calc(50% - .25rem); }
+    .question-reply textarea { font-size:16px; }
+    .question-reply button { min-block-size:44px; }
     .detail-back { position:sticky; inset-block-start:0; z-index:3; display:flex; inline-size:100%; min-inline-size:0; margin:0; min-block-size:44px; background:var(--panel); box-shadow:0 -.75rem 0 var(--panel); }
     #executions .log-tools { inset-block-start:calc(44px + .25rem); }
   }
@@ -587,9 +600,13 @@
     return hasUnconfirmed(task) || ['needs_confirmation','observing','running'].includes(task.state)?'needs_confirmation':task.state;
   }
   const statusClass = task => needsAction(task)?'status attention':isActive(task)?'status active':'status';
-  const statusText = task => task.archived ? (task.archive_pending?'封存待同步':'已封存') : label(taskState(task));
+  const statusText = task => {
+    if(task.archived)return task.archive_pending?'封存待同步':'已封存';
+    const progress=task.status==='completed'?planProgress(task):null;
+    return progress && progress.completed<progress.total?'已標記完成':label(taskState(task));
+  };
   let token='',authenticated=false,cookieSession=false,passwordEnabled=null,sources=[],selected=null,currentDetail=null,currentHandoff=null;
-  const detailCache=new Map(),detailRequests=new Map(),observationRequests=new Map(),handoffCache=new Map(),handoffRequests=new Map(),archiveBusy=new Set(),statusBusy=new Set();
+  const detailCache=new Map(),detailRequests=new Map(),observationRequests=new Map(),handoffCache=new Map(),handoffRequests=new Map(),archiveBusy=new Set(),statusBusy=new Set(),questionReplies=new Map(),questionBusy=new Set();
   let sessionVersion=0,queryVersion=0,selectionVersion=0,busy=null,paging=false,timer=null,clockTimer=null,queryTimer=null,connectionStale=false,connectionIncidents=[],connectionAvailability=[],connectionsLoaded=false,connectionsBusy=null;
   let queryPending=false;
   let restoredPages=Math.max(1,Math.min(100,Math.ceil(Number(params.get('pages')) || 1)));
@@ -1146,6 +1163,64 @@
     }
     placeChildren(panel.querySelector('.log-sections'),sections);panel.querySelector('#log-errors').hidden=!sections.some(section=>section.dataset.failed==='true');searchLogs(panel);return panel;
   }
+  const canReply = task => task.can_answer_questions===true && !task.archived && task.status!=='completed' && sources.some(source=>source.id===task.source_id && source.can_update_tasks);
+  function renderTaskAttention(task,events,previous) {
+    const section=previous || node('section');section.id='task-attention';section.setAttribute('aria-label','待處理事項');
+    const existing=new Map([...section.children].map(element=>[element.dataset.eventKey,element])),rows=[];
+    for(const [index,event] of events.entries()){
+      if(event.kind!=='question' || event.id==='pending' || !canReply(task)){
+        const paragraph=node('p',event.text);paragraph.dataset.eventKey=event.key;rows.push(paragraph);continue;
+      }
+      let form=existing.get(event.key);
+      if(!form?.matches('form')){
+        form=node('form',undefined,'question-reply');form.dataset.eventKey=event.key;form.dataset.questionId=event.id;
+        const label=node('label'),input=node('textarea'),actions=node('div',undefined,'reply-actions'),submit=node('button','送出回覆','primary'),error=node('p',undefined,'offline reply-error');
+        input.rows=2;input.maxLength=16000;input.required=true;input.placeholder='輸入回覆';submit.type='submit';error.setAttribute('role','alert');
+        actions.append(submit);form.append(label,input,actions,error);
+      }
+      let state=questionReplies.get(event.key);
+      if(!state){state={text:'',error:'',sending:false};questionReplies.set(event.key,state);}
+      const input=form.querySelector('textarea'),submit=form.querySelector('button'),label=form.querySelector('label'),error=form.querySelector('.reply-error');
+      input.id='question-answer-'+index;label.htmlFor=input.id;label.textContent=event.text;
+      if(input.value!==state.text)input.value=state.text;
+      input.readOnly=state.sending;submit.textContent=state.sending?'送出中…':'送出回覆';submit.disabled=questionBusy.has(key(task)) || !state.text.trim();
+      error.textContent=state.error;error.hidden=!state.error;
+      input.oninput=()=>{state.text=input.value;state.error='';error.textContent='';error.hidden=true;submit.disabled=questionBusy.has(key(task)) || !input.value.trim();};
+      form.onsubmit=e=>{e.preventDefault();if(input.reportValidity())answerQuestion(task,event);};
+      rows.push(form);
+    }
+    placeChildren(section,rows);return section;
+  }
+  async function answerQuestion(task,event) {
+    const identity=key(task),version=sessionVersion,source=sources.find(source=>source.id===task.source_id),state=questionReplies.get(event.key),answer=state?.text;
+    if(!answer?.trim() || state.sending || questionBusy.has(identity) || !canReply(task))return;
+    state.sending=true;state.error='';questionBusy.add(identity);renderDetails();
+    try{
+      const result=await api(scope(source)+'tasks/'+encodeURIComponent(task.id)+'/questions/'+encodeURIComponent(event.id)+'/answer',{answer},version);checkSession(version);
+      const before=countedTasks(tasksInScope([detailCache.get(identity) || task]));
+      const apply=item=>{
+        const newer=workObserved(item)>result.answered_at;
+        item.pending_questions=(item.pending_questions || []).filter(question=>String(question.id)!==event.id);
+        if(!newer){item.unanswered_operator_questions=result.remaining_questions;if(!result.remaining_questions && item.state==='waiting_operator')item.state='ready';}
+      };
+      for(const item of source.tasks)if(item.id===task.id)apply(item);
+      if(detailCache.has(identity))apply(detailCache.get(identity));apply(task);
+      const waiting=source.attentionTasks?.get(identity);if(waiting){apply(waiting);rememberAttention(source,[waiting]);}
+      handoffCache.delete(identity);handoffRequests.delete(identity);detailRequests.delete(identity);
+      const focusReply=document.activeElement?.closest('.question-reply')?.dataset.questionId===event.id;
+      if(currentDetail && selected && key(selected)===identity){selectionVersion++;apply(currentDetail);currentDetail.detailLoading=false;currentHandoff=null;detailCache.set(identity,currentDetail);}
+      const latest=detailCache.get(identity) || source.tasks.find(item=>item.id===task.id) || task,after=countedTasks(tasksInScope([latest]));
+      if(source.countScope===navigationScope() && source.scopeCounts)for(const field of Object.keys(after))source.scopeCounts[field]=Math.max(0,(source.scopeCounts[field] || 0)+after[field]-before[field]);
+      state.sending=false;questionBusy.delete(identity);questionReplies.delete(event.key);source.totalCount=null;queryVersion++;
+      renderTasks();renderDetails();notifyNavigation('已送出回覆');
+      if(focusReply && selected && key(selected)===identity)$('task-attention')?.querySelector('textarea')?.focus({preventScroll:true});
+      await refresh(true);
+    }catch(error){
+      if(!error.staleSession && version===sessionVersion){state.error='回覆未送出：'+error.message;if(error.status===409){queryVersion++;detailRequests.delete(identity);notifyNavigation(state.error);refresh(true).catch(()=>{});}}
+    }finally{
+      if(version===sessionVersion){if(state.sending){state.sending=false;questionBusy.delete(identity);}if(selected && key(selected)===identity)renderDetails();}
+    }
+  }
   function renderDetails() {
     const task=currentDetail;if(!task || !selected || key(task)!==key(selected))return;
     if($('complete-dialog').open)return;
@@ -1158,7 +1233,7 @@
     const heading=node('div',undefined,'detail-heading');heading.append(node('h2',task.title),node('span',statusText(task),statusClass(task)));d.append(heading);
     const source=sources.find(s=>s.id===task.source_id);
     const events=taskEvents(task);
-    if(events.length){const attention=node('section');attention.id='task-attention';attention.setAttribute('aria-label','待處理事項');for(const event of events)attention.append(node('p',event.text));d.append(attention);}
+    if(events.length){const previous=sameTask && $('task-attention'),attention=renderTaskAttention(task,events,previous);d.append(previous?Object.assign(node('section'),{id:'task-attention'}):attention);if(previous)preserved.push(previous);}
     if(sourceStale(source))d.append(node('p','來源連線待更新 · 上次讀取 '+stamp(source.observed_at)+(source.error?' · '+source.error:''),'offline status-context'));
     else if(taskState(task)==='waiting_runner')d.append(node('p','執行環境離線 · 最近心跳 '+stamp(task.liveness?.runner_last_seen),'status-context'));
     else if(taskState(task)==='needs_confirmation')d.append(node('p','執行狀態待確認 · 最近確認 '+stamp(processStamp(task)),'status-context'));
@@ -1172,8 +1247,9 @@
     const actions=node('div',undefined,'detail-actions');
     const star=node('button',favorite(task)?'已收藏':'收藏');star.id='favorite-task';star.setAttribute('aria-pressed',String(favorite(task)));star.onclick=()=>toggleFavorite(task);actions.append(star);
     const close=node('button','返回列表');close.id='close-detail';close.onclick=()=>closeDetail();actions.append(close);
-    const promptLabel=events.length?(task.unanswered_operator_questions || task.state==='waiting_operator'?'複製回覆指令':hasApproval(task)?'複製核准指令':'複製處理指令'):'複製接手指令';
-    for(const [id,text] of [['copy-prompt',promptLabel],['copy-summary','複製摘要']]){const b=node('button',text,id==='copy-prompt'?'primary':'');b.id=id;b.dataset.label=text;b.disabled=id==='copy-prompt' && (task.archived || archiveBusy.has(key(task)));b.addEventListener('click',()=>copyHandoff(task,id));actions.append(b);}
+    const directReply=canReply(task) && events.some(event=>event.kind==='question' && event.id!=='pending');
+    const promptLabel=events.length && !directReply?(task.unanswered_operator_questions || task.state==='waiting_operator'?'複製回覆指令':hasApproval(task)?'複製核准指令':'複製處理指令'):'複製接手指令';
+    for(const [id,text] of [['copy-prompt',promptLabel],['copy-summary','複製摘要']]){const b=node('button',text,id==='copy-prompt' && !directReply?'primary':'');b.id=id;b.dataset.label=text;b.disabled=id==='copy-prompt' && (task.archived || archiveBusy.has(key(task)));b.addEventListener('click',()=>copyHandoff(task,id));actions.append(b);}
     if(source.can_update_tasks){
       const group=node('div',undefined,'status-action'),button=node('button',statusBusy.has(key(task))?'儲存中…':task.status==='completed'?'重新開啟':'標記完成');
       button.id='task-status';button.disabled=task.archived || statusBusy.has(key(task)) || archiveBusy.has(key(task));button.addEventListener('click',()=>updateTaskStatus(task));group.append(button);
@@ -1184,7 +1260,7 @@
     if(task.summary){const summary=unchangedSummary?node('div'):renderSummary(task.summary,sameTask && Boolean(openStates.get('summary-more')));summary.id='task-summary';d.append(node('h3','工作摘要'),summary);}
     const plan=task.plan || currentHandoff?.handoff?.plan || [];
     if(plan.length){
-      d.append(node('h3','工作步驟'));const steps=node('ol');steps.id='steps';
+      d.append(node('h3','最後回報的步驟'));const steps=node('ol');steps.id='steps';
       for(const step of plan){const li=node('li',step.step,step.status==='completed'?'done':step.status==='in_progress'?'current':'');li.append(node('span',label(step.status),'step-state'));steps.append(li);}d.append(steps);
     }
     const handoff=node('details');handoff.id='handoff';handoff.open=sameTask && Boolean(openStates.get('handoff'));handoff.append(node('summary','交接資料'));
@@ -1314,8 +1390,9 @@
     if(!task.archived && (rawRunning(task) || hasPending(task)))observe(source,{task_id:task.id},version).catch(error=>{if(!error.staleSession && version===sessionVersion && selected && key(selected)===key(task)){taskFailed(source,error,version);renderSources();renderTasks();renderDetails();}});
     await detail;if(version===sessionVersion && currentDetail && selected && key(selected)===key(task)){markEventsRead(taskEvents(currentDetail));renderTasks();}
   }
-  function confirmCompletion() {
-    const dialog=$('complete-dialog');
+  function confirmCompletion(task) {
+    const dialog=$('complete-dialog'),progress=planProgress(task),remaining=progress?progress.total-progress.completed:0;
+    $('complete-description').textContent=(remaining?'還有 '+remaining+' 個步驟未完成，標記後保留原有步驟狀態。':'')+(hasPending(task) || rawRunning(task)?'執行或排隊中的工作會繼續。':'');
     return new Promise(resolve=>{
       dialog.addEventListener('close',()=>{
         const accepted=dialog.returnValue==='complete';dialog.returnValue='';resolve(accepted);
@@ -1326,7 +1403,8 @@
   async function updateTaskStatus(task) {
     const identity=key(task),version=sessionVersion,source=sources.find(source=>source.id===task.source_id),status=task.status==='completed'?'active':'completed';
     if(task.archived || statusBusy.has(identity) || archiveBusy.has(identity) || !source.can_update_tasks || $('complete-dialog').open)return;
-    if(status==='completed' && (hasPending(task) || rawRunning(task)) && !await confirmCompletion())return;
+    const progress=planProgress(task),unfinishedPlan=progress && progress.completed<progress.total;
+    if(status==='completed' && (unfinishedPlan || hasPending(task) || rawRunning(task)) && !await confirmCompletion(task))return;
     if(version!==sessionVersion || !authenticated)return;
     statusBusy.add(identity);delete task.statusError;renderDetails();
     try{
@@ -1486,7 +1564,7 @@
   }
   function clearSession() {
     for(const source of sources)source.stateRequest?.controller.abort();
-    sessionVersion++;queryVersion++;selectionVersion++;detailCache.clear();detailRequests.clear();observationRequests.clear();handoffCache.clear();handoffRequests.clear();archiveBusy.clear();statusBusy.clear();token='';authenticated=false;cookieSession=false;clearInterval(timer);clearInterval(clockTimer);clearTimeout(queryTimer);busy=null;paging=false;sources=[];selected=null;currentDetail=null;currentHandoff=null;connectionStale=false;connectionIncidents=[];connectionAvailability=[];connectionsLoaded=false;connectionsBusy=null;restoredPages=1;queryPending=false;
+    sessionVersion++;queryVersion++;selectionVersion++;detailCache.clear();detailRequests.clear();observationRequests.clear();handoffCache.clear();handoffRequests.clear();archiveBusy.clear();statusBusy.clear();questionReplies.clear();questionBusy.clear();token='';authenticated=false;cookieSession=false;clearInterval(timer);clearInterval(clockTimer);clearTimeout(queryTimer);busy=null;paging=false;sources=[];selected=null;currentDetail=null;currentHandoff=null;connectionStale=false;connectionIncidents=[];connectionAvailability=[];connectionsLoaded=false;connectionsBusy=null;restoredPages=1;queryPending=false;
     preferences=emptyPreferences();preferenceKey=null;$('attention-unread').checked=false;document.title='WebCodex 任務中心';resetAccountNavigation();autoLayoutPending=true;layoutScope='';clearTimeout(noticeTimer);$('navigation-notice').textContent='';renderSavedViews();if($('view-dialog').open)$('view-dialog').close();if($('workspace-dialog').open)$('workspace-dialog').close();
     if($('complete-dialog').open)$('complete-dialog').close('cancel');
     $('connection-log').hidden=true;$('connection-toggle').setAttribute('aria-expanded','false');$('connection-error').textContent='';renderConnections();

@@ -225,6 +225,22 @@ async function snapshotGeometry(browser,width,markup){
     await s.finish();return{before,after:g};
    });
   }
+  for(const width of [390,320]){
+   await check("mobile-summary-first-screen-"+width,async()=>{
+    const row=task(1,{title:"付款頁面手機版修正",summary:"付款頁面已完成。\n\n[查看成果](https://results.test/payment)"});
+    const s=await scenario(browser,{rows:[row],width});await s.page.setViewportSize({width,height:844});await s.start();await selectTask(s,"task-001");
+    const metrics=await s.page.evaluate(()=>{
+     const box=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom};};
+     return {summary:box(document.querySelector("#task-summary")),overview:[...document.querySelectorAll(".overview>div")].map(box),actions:[...document.querySelectorAll(".detail-actions button")].filter(e=>e.getClientRects().length).map(e=>({id:e.id,...box(e)})),overflow:document.documentElement.scrollWidth>innerWidth};
+    });
+    assert.ok(metrics.summary.y<=540,"summary content appears in the first screen: "+JSON.stringify(metrics));
+    assert.ok(Math.abs(metrics.overview[0].y-metrics.overview[1].y)<1,"timestamps share one row");
+    assert.ok(Math.abs(metrics.overview[2].y-metrics.overview[3].y)<1,"location and project share one row");
+    assert.equal(metrics.overflow,false);for(const action of metrics.actions)assert.ok(action.height>=44,action.id+" remains touch sized");
+    assert.equal(await s.page.locator("#detail .overview>div").count(),4,"all task metadata remains available");
+    await s.screenshot("mobile-summary-"+width);await s.finish();return metrics;
+   });
+  }
   for(const width of [1400,390]){
    await check("pending-action-copy-and-mobile-sort-"+width,async()=>{
     const data=[
