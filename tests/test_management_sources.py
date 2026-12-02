@@ -128,6 +128,7 @@ async def test_portal_archives_at_the_source_and_preserves_existing_process(harn
         ) as portal:
             listed = (await portal.get("/api/manage/sources")).json()
             assert listed == {
+                "preference_scope": "owner",
                 "sources": [
                     {
                         "id": "windows",
@@ -135,7 +136,7 @@ async def test_portal_archives_at_the_source_and_preserves_existing_process(harn
                         "runner_labels": {},
                         "can_update_tasks": True,
                     }
-                ]
+                ],
             }
             assert source.token not in json.dumps(listed)
             state = (await portal.get("/api/manage/sources/windows/state")).json()
@@ -1679,6 +1680,12 @@ async def test_unfinished_and_completed_filters_intersect_archive_without_resurr
             archived,
         )
         assert data["total_count"] == len(expected) and data["next_offset"] is None
+        assert data["scope_counts"] == {
+            "unfinished": 4,
+            "active": 1,
+            "attention": 2,
+            "unconfirmed": 1,
+        }
 
     # Completion changes the task list classification, not the saved work observations.
     all_tasks = data["tasks"]
@@ -1696,3 +1703,450 @@ async def test_unfinished_and_completed_filters_intersect_archive_without_resurr
         for task in manager.local_catalog("owner")
         if task["status"] == "completed"
     )
+
+
+@pytest.mark.parametrize("source", ["local", "windows"])
+async def test_navigation_terms_and_stable_order_before_pagination(activity_service, source):
+    service, original = activity_service
+    store = service.store
+    store.register("local", "instance", {"project": "b" * 64, "kaggle": "b" * 64})
+    service.config.clients["owner"].projects.append("local/kaggle")
+    target = store.create_task("owner", "local/kaggle", "Santa 2026 independent CUDA search")
+    decoy = store.create_task("owner", "local/kaggle", "Santa CPU search")
+    store.update_task(target["id"], "owner", "active", "HDD experiments", [])
+    extra = store.create_task("owner", "local/project", "A separate task")
+    for i in range(65):
+        store.create_task("owner", "local/project", f"Z task {i:02}")
+    manager = Sources(Management(service))
+    if source == "windows":
+        service.config.clients["owner"].management_sources = {
+            source: ManagementSource(url="https://windows.example", token="w" * 40)
+        }
+        calls = []
+        catalog = [
+            manager.management.describe(store.task(task["id"], "owner"))
+            for task in store.rows("SELECT id FROM tasks WHERE owner=?", ("owner",))
+        ]
+
+        async def upstream(request):
+            calls.append(request.url.path)
+            if request.url.path.endswith("/sources/local/state"):
+                return httpx.Response(400, json={"error": "Unknown management query parameter"})
+            offset = int(request.url.params["offset"])
+            return httpx.Response(
+                200,
+                json={
+                    "tasks": catalog[offset : offset + 60],
+                    "runners": manager.management.runners("owner"),
+                    "next_offset": offset + 60 if offset + 60 < len(catalog) else None,
+                    "observed_at": time.time(),
+                },
+            )
+
+        manager.remote_client = lambda *_: httpx.AsyncClient(
+            base_url="https://windows.example", transport=httpx.MockTransport(upstream)
+        )
+
+    async def query(value):
+        result = await manager.state(scoped_request(source, value))
+        assert result.status_code == 200
+        return json.loads(result.body)
+
+    separated = await query("q=CUDA%20Santa%20HDD&match=terms&window=1")
+    assert [t["id"] for t in separated["tasks"]] == [target["id"]]
+    assert separated["total_count"] == 1 and separated["next_offset"] is None
+    across = await query("q=kaggle%20CUDA&match=terms&window=1")
+    assert [t["id"] for t in across["tasks"]] == [target["id"]]
+    wrong = await query("q=Santa%20CUDA&match=terms&project=project&window=60")
+    assert wrong["total_count"] == 0
+    first = await query("order=project&window=1")
+    assert first["total_count"] == 69 and first["next_offset"] == 1
+    assert first["tasks"][0]["id"] == target["id"]  # alphabetic project, then task title
+    by_title = await query("order=title&window=1")
+    assert by_title["tasks"][0]["id"] == extra["id"]
+    by_created = await query("order=created&window=1")
+    assert by_created["tasks"][0]["title"] == "Z task 64"
+    store.update_task(decoy["id"], "owner", "active", "updated", [])
+    if source == "local":
+        assert (await query("order=project&window=1"))["tasks"][0]["id"] == target["id"]
+    else:
+        assert "/api/manage/state" in calls
+    await manager.close()
+
+
+async def test_invalid_navigation_parameters_are_rejected(activity_service):
+    service, _ = activity_service
+    manager = Sources(Management(service))
+    with pytest.raises(ValueError, match="Invalid task order"):
+        await manager.state(scoped_request(query="order=bogus"))
+    with pytest.raises(ValueError, match="Invalid task search mode"):
+        await manager.state(scoped_request(query="match=bogus"))
+    await manager.close()
+
+
+async def test_navigation_legacy_window_limits_reads_to_matching_scope(activity_service):
+    service, _ = activity_service
+    store = service.store
+    manager = Sources(Management(service))
+    service.config.clients["owner"].management_sources = {
+        "windows": ManagementSource(url="https://windows.example", token="w" * 40)
+    }
+    target = store.create_task("owner", "local/project", "Santa 2026 CUDA")
+    for index in range(65):
+        store.create_task("owner", "local/project", f"Santa CPU {index:02}")
+    for index in range(100):
+        old = store.create_task("owner", "local/project", f"Unrelated history {index}")
+        store.update_task(old["id"], "owner", "completed", "", [])
+    calls = []
+
+    async def upstream(request):
+        assert request.url.path == "/api/manage/sources/local/state"
+        params = request.url.params
+        calls.append(dict(params))
+        if "order" in params or "match" in params:
+            return httpx.Response(400, json={"error": "Unknown management query parameter"})
+        result = await manager.state(scoped_request(query=request.url.query.decode()))
+        return httpx.Response(result.status_code, json=json.loads(result.body))
+
+    manager.remote_client = lambda *_: httpx.AsyncClient(
+        base_url="https://windows.example", transport=httpx.MockTransport(upstream)
+    )
+    result = json.loads(
+        (
+            await manager.state(
+                scoped_request(
+                    "windows", "q=Santa%20CUDA&match=terms&order=title&state=unfinished&window=2"
+                )
+            )
+        ).body
+    )
+    assert result["total_count"] == 1
+    assert [task["id"] for task in result["tasks"]] == [target["id"]]
+    assert len(calls) == 3
+    assert calls[1]["q"] == calls[2]["q"] == "santa"
+    assert calls[1]["state"] == calls[2]["state"] == "unfinished"
+    assert calls[2]["window"] == "66"
+    await manager.close()
+
+
+@pytest.mark.parametrize("count", [0, 1, 10, 11, 50, 51, 100, 101])
+async def test_navigation_scope_counts_ignore_search_history_and_saved_ids(
+    activity_service, monkeypatch, count
+):
+    service, original = activity_service
+    store = service.store
+    tasks = [original]
+    if count == 0:
+        service.set_task_archive("owner", original["id"], time.time())
+        tasks = []
+    for index in range(max(0, count - 1)):
+        tasks.append(store.create_task("owner", "local/project", f"Scale {index:03}"))
+    completed = store.create_task("owner", "local/project", "Completed")
+    store.update_task(completed["id"], "owner", "completed", "", [])
+    archived = store.create_task("owner", "local/project", "Archived")
+    service.set_task_archive("owner", archived["id"], time.time())
+    foreign = store.create_task("other", "local/project", "Other owner")
+    store.register("local", "instance", {"project": "b" * 64, "kaggle": "b" * 64})
+    service.config.clients["owner"].projects.append("local/kaggle")
+    store.create_task("owner", "local/kaggle", "Other project")
+    manager = Sources(Management(service))
+    catalog_calls, described = [], []
+    original_catalog, original_describe = manager.local_catalog, manager.management.describe
+
+    def catalog(owner):
+        catalog_calls.append(owner)
+        return original_catalog(owner)
+
+    def describe(task):
+        described.append(task["id"])
+        return original_describe(task)
+
+    monkeypatch.setattr(manager, "local_catalog", catalog)
+    monkeypatch.setattr(manager.management, "describe", describe)
+    counts = {"unfinished": count, "active": 0, "attention": 0, "unconfirmed": 0}
+    for params in (
+        {"q": "no such title", "state": "completed", "archived": "all"},
+        {"ids": "[]", "state": "unfinished"},
+        {"ids": json.dumps([foreign["id"]]), "state": "all"},
+        {"archived": "archived", "state": "all"},
+    ):
+        query = str(httpx.QueryParams({"project": "project", "window": "1", **params}))
+        data = json.loads((await manager.state(scoped_request(query=query))).body)
+        assert data["scope_counts"] == counts
+    assert len(catalog_calls) == 4
+    assert set(described) <= {archived["id"], original["id"] if count == 0 else archived["id"]}
+    if count:
+        # This task is beyond the default 60-row page at 83/101 tasks.
+        target = tasks[-1]
+        query = str(
+            httpx.QueryParams(
+                {
+                    "ids": json.dumps([target["id"]]),
+                    "order": "title",
+                    "window": 1,
+                    "project": "project",
+                }
+            )
+        )
+        data = json.loads((await manager.state(scoped_request(query=query))).body)
+        assert [task["id"] for task in data["tasks"]] == [target["id"]]
+        assert data["total_count"] == 1 and data["next_offset"] is None
+        assert data["scope_counts"] == counts
+        assert described[-1] == target["id"]
+    await manager.close()
+
+
+@pytest.mark.parametrize(
+    "value", ["null", "{}", '"task"', "[null]", '["../task"]', json.dumps(["task"] * 201)]
+)
+async def test_navigation_saved_ids_reject_invalid_inputs(activity_service, value):
+    service, _ = activity_service
+    manager = Sources(Management(service))
+    with pytest.raises(ValueError, match="Task IDs must be an array"):
+        await manager.state(scoped_request(query=str(httpx.QueryParams({"ids": value}))))
+    await manager.close()
+
+
+async def test_navigation_old_window_seeks_saved_ids_without_reading_history(activity_service):
+    service, original = activity_service
+    manager = Sources(Management(service))
+    service.config.clients["owner"].management_sources = {
+        "windows": ManagementSource(url="https://windows.example", token="w" * 40)
+    }
+    tasks = [original]
+    for index in range(100):
+        tasks.append(service.store.create_task("owner", "local/project", f"Task {index:03}"))
+    targets = [tasks[82], tasks[100]]
+    calls = []
+
+    async def upstream(request):
+        assert request.url.path == "/api/manage/sources/local/state"
+        params = request.url.params
+        calls.append(dict(params))
+        if set(params).intersection({"ids", "order", "match"}):
+            return httpx.Response(400, json={"error": "Unknown management query parameter"})
+        result = await manager.state(scoped_request(query=request.url.query.decode()))
+        data = json.loads(result.body)
+        data.pop("scope_counts")  # An old source's partial window has no scope counts.
+        return httpx.Response(result.status_code, json=data)
+
+    manager.remote_client = lambda *_: httpx.AsyncClient(
+        base_url="https://windows.example", transport=httpx.MockTransport(upstream)
+    )
+    params = {
+        "ids": json.dumps([task["id"] for task in targets]),
+        "state": "unfinished",
+        "order": "title",
+        "window": 1,
+    }
+    data = json.loads(
+        (await manager.state(scoped_request("windows", str(httpx.QueryParams(params))))).body
+    )
+    assert data["total_count"] == 2 and data["next_offset"] == 1
+    assert data["tasks"][0]["id"] == targets[0]["id"]
+    assert data["tasks"][0]["source_id"] == "windows"
+    assert "scope_counts" not in data
+    assert len(calls) == 3
+    assert {call["q"] for call in calls[1:]} == {task["id"] for task in targets}
+    assert all(call["window"] == "1" and call["state"] == "unfinished" for call in calls[1:])
+    empty = json.loads((await manager.state(scoped_request("windows", "ids=[]&window=60"))).body)
+    assert empty["tasks"] == [] and empty["total_count"] == 0 and empty["next_offset"] is None
+    assert len(calls) == 5 and calls[-1]["window"] == "1"
+    await manager.close()
+
+
+async def test_navigation_remote_counts_preserved_with_environment_scope(activity_service):
+    service, original = activity_service
+    store = service.store
+    store.register("wsl", "instance", {"project": "b" * 64})
+    service.config.clients["owner"].projects.append("wsl/project")
+    remote_task = store.create_task("owner", "wsl/project", "WSL task")
+    service.config.clients["owner"].management_sources = {
+        "windows": ManagementSource(
+            url="https://windows.example",
+            token="w" * 40,
+            label="Windows",
+            runner_labels={"wsl": "WSL"},
+        )
+    }
+    manager = Sources(Management(service))
+    calls = []
+
+    async def upstream(request):
+        assert request.url.path == "/api/manage/sources/local/state"
+        calls.append(dict(request.url.params))
+        result = await manager.state(scoped_request(query=request.url.query.decode()))
+        return httpx.Response(result.status_code, json=json.loads(result.body))
+
+    manager.remote_client = lambda *_: httpx.AsyncClient(
+        base_url="https://windows.example", transport=httpx.MockTransport(upstream)
+    )
+    for environment, task_id in [("Windows", original["id"]), ("WSL", remote_task["id"])]:
+        params = {"window": 1, "environment": environment, "q": "no such task"}
+        result = json.loads(
+            (await manager.state(scoped_request("windows", str(httpx.QueryParams(params))))).body
+        )
+        assert result["tasks"] == []
+        assert result["scope_counts"] == {
+            "unfinished": 1,
+            "active": 0,
+            "attention": 0,
+            "unconfirmed": 0,
+        }
+        params.pop("q")
+        params["ids"] = json.dumps([task_id])
+        result = json.loads(
+            (await manager.state(scoped_request("windows", str(httpx.QueryParams(params))))).body
+        )
+        assert [task["id"] for task in result["tasks"]] == [task_id]
+    assert len(calls) == 4
+    await manager.close()
+
+
+async def test_navigation_preferences_are_scoped_to_authenticated_client(activity_service):
+    service, _ = activity_service
+    manager = Sources(Management(service))
+    for owner in ("owner", "other"):
+        data = json.loads((await manager.listing(scoped_request(owner=owner))).body)
+        assert data["preference_scope"] == owner
+        assert service.config.clients[owner].token not in json.dumps(data)
+    await manager.close()
+
+
+async def test_task_center_compact_plan_progress_uses_only_selected_records(
+    activity_service, monkeypatch
+):
+    service, original = activity_service
+    store = service.store
+    plans = [
+        [
+            {
+                "step": f"Step {i + 1}",
+                "status": "completed" if i < done else "in_progress" if i == done else "pending",
+            }
+            for i in range(8)
+        ]
+        for done in (1, 7, 8)
+    ]
+    tasks = [original] + [
+        store.create_task("owner", "local/project", f"Progress {i}") for i in range(3)
+    ]
+    for task, plan in zip(tasks, plans, strict=False):
+        store.update_task(task["id"], "owner", "active", "Latest task report", plan)
+    for i in range(100):
+        store.create_task("owner", "local/project", f"Unrelated {i}")
+    manager = Sources(Management(service))
+    read_ids = []
+    original_task = manager.management.task
+
+    def read_task(owner, task_id):
+        read_ids.append(task_id)
+        return original_task(owner, task_id)
+
+    monkeypatch.setattr(manager.management, "task", read_task)
+    for index, task in enumerate(tasks):
+        query = str(httpx.QueryParams({"ids": json.dumps([task["id"]]), "window": 1}))
+        data = json.loads((await manager.state(scoped_request(query=query))).body)
+        row = data["tasks"][0]
+        assert "plan" not in row
+        assert data["total_count"] == 1
+        if index < len(plans):
+            expected = (1, 7, 8)[index]
+            assert row["plan_progress"] == {
+                "completed": expected,
+                "total": 8,
+                "current_step": f"Step {expected + 1}" if expected < 8 else None,
+                "reported_at": store.task(task["id"], "owner")["updated"],
+            }
+        else:
+            assert row["plan_progress"] is None
+    assert read_ids == [task["id"] for task in tasks]
+    # A plan-only update must reach the next list response without a detail request.
+    store.update_task(original["id"], "owner", "active", "New report", plans[1])
+    query = str(httpx.QueryParams({"ids": json.dumps([original["id"]]), "window": 1}))
+    refreshed = json.loads((await manager.state(scoped_request(query=query))).body)
+    assert refreshed["tasks"][0]["plan_progress"]["completed"] == 7
+    assert read_ids[-1] == original["id"]
+    await manager.close()
+
+
+async def test_task_center_remote_progress_passthrough_and_legacy_missing(activity_service):
+    service, original = activity_service
+    service.config.clients["owner"].management_sources = {
+        "windows": ManagementSource(url="https://windows.example", token="w" * 40)
+    }
+    manager = Sources(Management(service))
+    progress = {"completed": 7, "total": 8, "current_step": "Review", "reported_at": time.time()}
+    row = manager.management.describe(service.store.task(original["id"], "owner"))
+    payload = {
+        "tasks": [{**row, "plan_progress": progress}],
+        "total_count": 1,
+        "next_offset": None,
+        "runners": [],
+        "projects": [],
+        "observed_at": time.time(),
+    }
+    paths = []
+
+    def upstream(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json=payload)
+
+    source = service.config.clients["owner"].management_sources["windows"]
+    manager.clients[("owner", "windows", source.url, source.token)] = httpx.AsyncClient(
+        base_url=source.url, transport=httpx.MockTransport(upstream)
+    )
+    data = json.loads((await manager.state(scoped_request("windows", "window=1"))).body)
+    assert data["tasks"][0]["plan_progress"] == progress
+    del payload["tasks"][0]["plan_progress"]
+    legacy = json.loads((await manager.state(scoped_request("windows", "window=1"))).body)
+    assert "plan_progress" not in legacy["tasks"][0]
+    assert paths == ["/api/manage/sources/local/state"] * 2
+    await manager.close()
+
+
+@pytest.mark.parametrize("source_id", ["local", "windows"])
+async def test_task_center_progress_detail_updates_and_clears(activity_service, source_id):
+    service, task = activity_service
+    manager = Sources(Management(service))
+    if source_id == "windows":
+        source = ManagementSource(url="https://windows.example", token="w" * 40)
+        service.config.clients["owner"].management_sources = {"windows": source}
+
+        def upstream(request):
+            assert request.url.path == "/api/manage/tasks/" + task["id"]
+            record = service.store.task(task["id"], "owner")
+            return httpx.Response(
+                200, json={**manager.management.describe(record), "plan": record["plan"]}
+            )
+
+        manager.clients[("owner", "windows", source.url, source.token)] = httpx.AsyncClient(
+            base_url=source.url, transport=httpx.MockTransport(upstream)
+        )
+    for completed in (1, 7, None):
+        plan = (
+            [
+                {
+                    "step": f"Step {i + 1}",
+                    "status": "completed"
+                    if i < completed
+                    else "in_progress"
+                    if i == completed
+                    else "pending",
+                }
+                for i in range(8)
+            ]
+            if completed is not None
+            else []
+        )
+        service.store.update_task(task["id"], "owner", "active", "Progress update", plan)
+        detail = await manager.detail_data("owner", source_id, task["id"])
+        assert detail["plan"] == plan
+        if completed is None:
+            assert detail["plan_progress"] is None
+        else:
+            assert detail["plan_progress"]["completed"] == completed
+            assert detail["plan_progress"]["total"] == 8
+            assert detail["plan_progress"]["current_step"] == f"Step {completed + 1}"
+            assert detail["plan_progress"]["reported_at"] == detail["updated"]
+    await manager.close()

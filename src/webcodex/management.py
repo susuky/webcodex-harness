@@ -41,10 +41,14 @@ def execution_freshness(task: dict, *, now: float | None = None) -> dict:
             not task.get("runner_online")
             or now - (process.get("observed_at") or 0) > PROCESS_FRESH_SECONDS
         )
-        return {
-            **process,
-            "display_status": "unconfirmed" if unconfirmed else process.get("status"),
-        }
+        display_status = "unconfirmed" if unconfirmed else process.get("status")
+        if (
+            process.get("status") == "completed"
+            and type(process.get("exit_code")) is int
+            and process["exit_code"] != 0
+        ):
+            display_status = "failed"
+        return {**process, "display_status": display_status}
 
     task["processes"] = [process_view(process) for process in task.get("processes", [])]
     if "outputs" in task:
@@ -57,6 +61,18 @@ def execution_freshness(task: dict, *, now: float | None = None) -> dict:
         sum(process.get("status") == "running" for process in task["processes"]),
     )
     work.update(confirmed_running_count=fresh, unconfirmed_count=max(0, observed - fresh))
+    job_counts = work.get("job_counts")
+    active_pending = (
+        bool(job_counts["queued"] or job_counts["running"])
+        if job_counts is not None
+        else any(job.get("status") in {"queued", "running"} for job in task.get("jobs", []))
+    )
+    pending_approval = (
+        bool(job_counts["pending_approval"])
+        if job_counts is not None
+        else task.get("state") == "pending_approval"
+        or any(job.get("status") == "pending_approval" for job in task.get("jobs", []))
+    )
     task["liveness"] = {**liveness, "work": work}
     if task.get("archived"):
         task["state"] = "archived"
@@ -64,13 +80,11 @@ def execution_freshness(task: dict, *, now: float | None = None) -> dict:
         task["state"] = "completed"
     elif task.get("state") in {"project_changed", "waiting_operator"}:
         pass
-    elif fresh or any(job.get("status") in {"queued", "running"} for job in task.get("jobs", [])):
+    elif fresh or active_pending:
         task["state"] = "observing" if task.get("runner_online") else "waiting_runner"
-    elif task.get("state") == "pending_approval" or any(
-        job.get("status") == "pending_approval" for job in task.get("jobs", [])
-    ):
+    elif pending_approval:
         task["state"] = "pending_approval"
-    elif work.get("pending_count") or task.get("jobs"):
+    elif job_counts is None and (work.get("pending_count") or task.get("jobs")):
         task["state"] = "observing" if task.get("runner_online") else "waiting_runner"
     elif work["unconfirmed_count"]:
         task["state"] = "needs_confirmation"
@@ -117,7 +131,10 @@ class Management:
         )
         external = " AND ".join("request_id NOT LIKE ?" for _ in INTERNAL_OBSERVATION_PREFIXES)
         pending = store.rows(
-            "SELECT id AS job_id,tool,status,updated,count(*) OVER () AS pending_count "
+            "SELECT id AS job_id,tool,status,updated,count(*) OVER () AS pending_count,"
+            "sum(status='queued') OVER () AS queued_count,"
+            "sum(status='running') OVER () AS running_count,"
+            "sum(status='pending_approval') OVER () AS pending_approval_count "
             "FROM jobs INDEXED BY pending_jobs WHERE owner=? AND task_id=? "
             "AND status IN ('queued','pending_approval','running') "
             f"AND (request_id IS NULL OR ({external})) ORDER BY created LIMIT 100",
@@ -131,6 +148,10 @@ class Management:
             "running_count": len(running),
             "observed_at": min((process["observed_at"] for process in running), default=None),
             "pending_count": pending[0]["pending_count"] if pending else 0,
+            "job_counts": {
+                status: pending[0][status + "_count"] if pending else 0
+                for status in ("queued", "running", "pending_approval")
+            },
         }
         binding = (
             runner["project_roots"].get(task["project"], {}).get("binding")

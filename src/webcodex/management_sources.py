@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from contextlib import asynccontextmanager
@@ -59,6 +60,31 @@ class TaskUnavailable(Exception):
     pass
 
 
+def plan_progress(task: dict) -> dict | None:
+    plan = task.get("plan")
+    if (
+        not isinstance(plan, list)
+        or not plan
+        or any(
+            not isinstance(step, dict)
+            or not isinstance(step.get("step"), str)
+            or not isinstance(step.get("status"), str)
+            or step["status"] not in {"pending", "in_progress", "completed"}
+            for step in plan
+        )
+    ):
+        return None
+    return {
+        "completed": sum(step["status"] == "completed" for step in plan),
+        "total": len(plan),
+        "current_step": next(
+            (step["step"] for step in plan if step["status"] == "in_progress"),
+            next((step["step"] for step in plan if step["status"] == "pending"), None),
+        ),
+        "reported_at": task["updated"],
+    }
+
+
 def priority(task: dict) -> int:
     if task.get("archived"):
         return 4
@@ -68,9 +94,19 @@ def priority(task: dict) -> int:
         return task["_priority"]
     work = (task.get("liveness") or {}).get("work") or {}
     jobs = task.get("jobs", [])
-    active_pending = any(job.get("status") in {"queued", "running"} for job in jobs)
-    if not jobs:
-        active_pending = bool(work.get("pending_count")) and task.get("state") != "pending_approval"
+    job_counts = work.get("job_counts")
+    if job_counts is not None:
+        active_pending = bool(job_counts["queued"] or job_counts["running"])
+        pending_approval = bool(job_counts["pending_approval"])
+    else:
+        active_pending = any(job.get("status") in {"queued", "running"} for job in jobs)
+        if not jobs:
+            active_pending = (
+                bool(work.get("pending_count")) and task.get("state") != "pending_approval"
+            )
+        pending_approval = task.get("state") == "pending_approval" or any(
+            job.get("status") == "pending_approval" for job in jobs
+        )
     if (
         work.get("confirmed_running_count", work.get("running_count"))
         or active_pending
@@ -79,13 +115,9 @@ def priority(task: dict) -> int:
         )
     ):
         return 0
-    if task.get("unanswered_operator_questions") or any(
-        job.get("status") == "pending_approval" for job in jobs
-    ):
+    if task.get("unanswered_operator_questions") or pending_approval:
         return 1
-    return (
-        1 if task.get("state") in {"waiting_operator", "pending_approval", "project_changed"} else 2
-    )
+    return 1 if task.get("state") in {"waiting_operator", "project_changed"} else 2
 
 
 class Sources:
@@ -444,6 +476,7 @@ class Sources:
         )
         return self.response(
             {
+                "preference_scope": owner,
                 "sources": [
                     {
                         "id": source_id,
@@ -455,7 +488,7 @@ class Sources:
                         in self.service.config.clients[owner].permissions,
                     }
                     for source_id in (["local"] if local else []) + list(sources)
-                ]
+                ],
             }
         )
 
@@ -710,6 +743,15 @@ class Sources:
             for field in ("running_count", "pending_count")
         ):
             raise SourceUnavailable("來源回傳了無效的工作狀態")
+        job_counts = work.get("job_counts")
+        if "job_counts" in work and (
+            not isinstance(job_counts, dict)
+            or any(
+                type(job_counts.get(status)) is not int or job_counts[status] < 0
+                for status in ("queued", "running", "pending_approval")
+            )
+        ):
+            raise SourceUnavailable("來源回傳了無效的工作狀態")
         activity = liveness.get("conversation")
         if activity is not None:
             if not isinstance(activity, dict) or any(
@@ -792,7 +834,20 @@ class Sources:
         if environment and any(task["environment_label"] != environment for task in tasks):
             raise SourceUnavailable("來源回傳了無效的任務清單")
         await self.source_recovered(owner, source_id, "state")
+        counts = data.get("scope_counts")
+        valid_counts = (
+            isinstance(counts, dict)
+            and all(
+                type(counts.get(name)) is int and counts[name] >= 0
+                for name in ("unfinished", "attention", "active", "unconfirmed")
+            )
+            and all(
+                counts[name] <= counts["unfinished"]
+                for name in ("attention", "active", "unconfirmed")
+            )
+        )
         return {
+            **({"scope_counts": counts} if valid_counts else {}),
             "source_id": source_id,
             "source_label": self.label(owner, source_id),
             "tasks": tasks,
@@ -870,6 +925,9 @@ class Sources:
             "project",
             "environment",
             "archived",
+            "order",
+            "match",
+            "ids",
         }
         if source is None:
             allowed_params.update(("runner_in", "runner_not_in"))
@@ -885,6 +943,22 @@ class Sources:
         project = params.get("project", "")
         environment = params.get("environment", "")
         archived = params.get("archived", "active")
+        order = params.get("order", "activity")
+        match = params.get("match", "phrase")
+        if order not in {"activity", "project", "created", "title"}:
+            raise ValueError("Invalid task order")
+        if match not in {"phrase", "terms"}:
+            raise ValueError("Invalid task search mode")
+        terms = query.split() if match == "terms" else [query] if query else []
+        ids = None
+        if "ids" in params:
+            try:
+                values = json.loads(params["ids"])
+                if not isinstance(values, list) or len(values) > 200:
+                    raise ValueError
+                ids = {identifier(value) for value in values}
+            except (ValueError, TypeError):
+                raise ValueError("Task IDs must be an array of at most 200 identifiers") from None
         if offset < 0 or not 1 <= limit <= 100 or len(query) > 2000:
             raise ValueError("Invalid task query or page")
         if window is not None:
@@ -913,6 +987,36 @@ class Sources:
             url = urlsplit(source.url)
             if url.scheme == "http" and url.hostname == "127.0.0.1" and url.port is not None:
                 request.state.source_loopback_port = url.port
+
+        def matches_query(task):
+            if ids is not None and task["id"] not in ids:
+                return False
+            if not terms:
+                return True
+            searchable = " ".join(
+                str(task.get(k, "")) for k in ("id", "title", "runner", "project", "summary")
+            ).casefold()
+            return all(term in searchable for term in terms)
+
+        def sort_key(task):
+            created = task.get("created_at") or 0
+            if order == "created":
+                return -created, task["id"]
+            project_name = task["project"].casefold()
+            title = task["title"].casefold()
+            if order == "project":
+                return project_name, title, -created, task["id"]
+            if order == "title":
+                return title, project_name, -created, task["id"]
+            activity = (task.get("liveness") or {}).get("conversation") or {}
+            latest = (
+                task.get("_activity")
+                if source is None
+                else activity.get("finished_at") or activity.get("started_at")
+            )
+            updated = task.get("updated", 0)
+            return priority(task), -(latest or updated), -updated, task["id"]
+
         started = time.monotonic()
         try:
             if source and window is not None and not self.archived_ids(owner, source_id):
@@ -920,6 +1024,42 @@ class Sources:
                 page = await self.remote_window(owner, source_id, params, window)
                 if page is not None:
                     return self.response(page)
+                if {"order", "match", "ids"}.intersection(params):
+                    # Older window sources still filter server-side. ID queries seek
+                    # just the saved tasks, rather than loading their whole history.
+                    compatible = dict(params)
+                    for name in ("order", "match", "ids"):
+                        compatible.pop(name, None)
+                    if match == "terms" and terms:
+                        compatible["q"] = max(terms, key=len)
+                    rows = []
+                    for task_id in sorted(ids) if ids else [None]:
+                        requested = dict(compatible)
+                        size = 1 if ids is not None else window
+                        requested["window"] = str(size)
+                        if task_id is not None:
+                            requested["q"] = task_id
+                        page = await self.remote_window(owner, source_id, requested, size)
+                        if page is None:
+                            break
+                        if page["next_offset"] is not None and ids != set():
+                            requested["window"] = str(page["total_count"])
+                            page = await self.remote_window(
+                                owner, source_id, requested, page["total_count"]
+                            )
+                        if page is None or page["next_offset"] is not None and ids != set():
+                            break
+                        rows.extend(task for task in page["tasks"] if matches_query(task))
+                    if page is not None and (page["next_offset"] is None or ids == set()):
+                        rows = sorted({task["id"]: task for task in rows}.values(), key=sort_key)
+                        return self.response(
+                            {
+                                **page,
+                                "tasks": rows[:window],
+                                "total_count": len(rows),
+                                "next_offset": window if len(rows) > window else None,
+                            }
+                        )
             data = (
                 await self.remote_catalog(owner, source_id)
                 if source
@@ -971,7 +1111,8 @@ class Sources:
                     key=lambda pair: (pair[1], pair[0]),
                 )
             ]
-            tasks = [
+
+            scoped = [
                 task
                 for task in catalog
                 if (not runner or task.get("runner") == runner)
@@ -982,15 +1123,45 @@ class Sources:
                     not environment
                     or self.environment_label(owner, source_id, task["runner"]) == environment
                 )
-                and (archived == "all" or bool(task["archived"]) == (archived == "archived"))
-                and (
-                    not query
-                    or query
-                    in " ".join(
-                        str(task.get(k, ""))
-                        for k in ("id", "title", "runner", "project", "summary")
-                    ).casefold()
+            ]
+
+            def attention(task):
+                job_counts = task.get("liveness", {}).get("work", {}).get("job_counts")
+                pending_approval = (
+                    bool(job_counts["pending_approval"])
+                    if job_counts is not None
+                    else task.get("state") == "pending_approval"
+                    or any(job.get("status") == "pending_approval" for job in task.get("jobs", []))
                 )
+                return bool(
+                    task.get("_attention")
+                    or task.get("unanswered_operator_questions")
+                    or task.get("state") in {"waiting_operator", "project_changed"}
+                    or pending_approval
+                )
+
+            def unconfirmed(task):
+                return bool(
+                    task.get("_unconfirmed")
+                    or task.get("liveness", {}).get("work", {}).get("unconfirmed_count")
+                )
+
+            # One catalog projection serves both the scoped counts and the current
+            # page. Search, saved IDs, and historical views never change these counts.
+            unfinished = [
+                task for task in scoped if not task["archived"] and task["status"] != "completed"
+            ]
+            scope_counts = {
+                "unfinished": len(unfinished),
+                "attention": sum(attention(task) for task in unfinished),
+                "active": sum(priority(task) == 0 for task in unfinished),
+                "unconfirmed": sum(unconfirmed(task) for task in unfinished),
+            }
+            tasks = [
+                task
+                for task in scoped
+                if (archived == "all" or bool(task["archived"]) == (archived == "archived"))
+                and matches_query(task)
                 and (
                     state == "all"
                     or state == "completed"
@@ -1002,35 +1173,13 @@ class Sources:
                         and priority(task) == 0
                         or not task["archived"]
                         and state == "attention"
-                        and (
-                            task.get("_attention")
-                            or task.get("unanswered_operator_questions")
-                            or task.get("state")
-                            in {"waiting_operator", "pending_approval", "project_changed"}
-                            or any(
-                                job.get("status") == "pending_approval"
-                                for job in task.get("jobs", [])
-                            )
-                        )
+                        and attention(task)
                         or not task["archived"]
                         and state == "unconfirmed"
-                        and (
-                            task.get("_unconfirmed")
-                            or task.get("liveness", {}).get("work", {}).get("unconfirmed_count")
-                        )
+                        and unconfirmed(task)
                     )
                 )
             ]
-
-            def sort_key(task):
-                activity = (task.get("liveness") or {}).get("conversation") or {}
-                latest = (
-                    task.get("_activity")
-                    if source is None
-                    else activity.get("finished_at") or activity.get("started_at")
-                )
-                updated = task.get("updated", 0)
-                return priority(task), -(latest or updated), -updated, task["id"]
 
             tasks.sort(key=sort_key)
             selected = tasks[offset : offset + limit]
@@ -1039,9 +1188,10 @@ class Sources:
                 for index, task in enumerate(selected):
                     if index and index % 60 == 0:
                         await asyncio.sleep(0)
-                    described.append(
-                        self.management.describe(self.management.task(owner, task["id"]))
-                    )
+                    record = self.management.task(owner, task["id"])
+                    row = self.management.describe(record)
+                    row["plan_progress"] = plan_progress(record)
+                    described.append(row)
                 selected = described
             return self.response(
                 {
@@ -1052,6 +1202,7 @@ class Sources:
                     "runners": [self.tag(owner, source_id, runner) for runner in data["runners"]],
                     "next_offset": offset + limit if offset + limit < len(tasks) else None,
                     "total_count": len(tasks),
+                    "scope_counts": scope_counts,
                     "observed_at": data["observed_at"],
                 }
             )
@@ -1238,12 +1389,15 @@ class Sources:
                 self.management.task(owner, task_id)
             except ValueError:
                 raise TaskUnavailable("任務不存在或無權存取") from None
-            return self.management.detail_data(owner, task_id)
+            data = self.management.detail_data(owner, task_id)
+            return {**data, "plan_progress": plan_progress(data)}
         async with self.remote_client(owner, source_id) as client:
             data = await self.remote_request(client, "GET", "tasks/" + task_id)
         if data.get("id") != task_id:
             raise SourceUnavailable("來源回傳了不同的任務")
         self.validate_remote_task(data)
+        if "plan" in data:
+            data["plan_progress"] = plan_progress(data)
         if data.get("created_at") is None:
             try:
                 data["created_at"] = await self.remote_creation_time(owner, source_id, task_id)
