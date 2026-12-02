@@ -139,10 +139,12 @@ class Management:
             if runner
             else None
         )
-        unanswered = store.one(
-            "SELECT count(*) AS count FROM questions WHERE task_id=? AND answer IS NULL",
+        pending_questions = store.rows(
+            "SELECT id,question,created FROM questions WHERE task_id=? AND answer IS NULL "
+            "ORDER BY created,id",
             (task["id"],),
-        )["count"]
+        )
+        unanswered = len(pending_questions)
         state = (
             "project_changed"
             if binding != task["binding"]
@@ -186,6 +188,7 @@ class Management:
                 "started_at": started["started_at"] if started else None,
                 "state": state,
                 "unanswered_operator_questions": unanswered,
+                "pending_questions": pending_questions,
                 "processes": processes,
                 "jobs": [
                     {k: j.get(k) for k in ("job_id", "tool", "status", "updated")} for j in pending
