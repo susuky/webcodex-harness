@@ -62,6 +62,8 @@ The task center brings Windows, WSL and Ubuntu tasks into one page. Search by ta
 
 The default view shows unfinished tasks. Status filters also cover running or queued work, tasks needing attention, unconfirmed execution status, completed tasks and archived tasks. With write permission, you can mark a task complete, reopen it, archive it or restore it. Archiving pauses new work and dispatch from the task queue. Already dispatched work can finish. Restore the task to resume work or dispatch its queued jobs.
 
+The attention view brings pending questions and approvals together, with an unread filter. With write permission and a supporting source, you can answer questions directly; drafts survive automatic refreshes and task navigation. Favorite frequent tasks, save filter and layout combinations, and opt into notifications.
+
 Multiple Servers can appear in one task center through configured sources. See [Task center setup](docs/INSTALLATION.md#統一任務中心). The task center and task card interfaces use Traditional Chinese.
 
 ## Task card in ChatGPT
