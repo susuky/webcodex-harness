@@ -190,7 +190,40 @@ uv run webcodex backup
 
 backup 依要求複製設定與 SQLite 資料庫。日常工具、專案授權與程式更新不會自動備份整份工作歷史。回復程式版本時依該版本的 state schema 處理，服務停止後再進行資料結構轉換或資料還原。`process_states` 只允許一個 Server 寫入同一 state。
 
-若需回復到使用 `agent_observations` 的舊版，或從該版再次升級，先停止 Server 並依對應方向轉換狀態表。[舊版狀態表轉換步驟](https://github.com/susuky/webcodex-harness/blob/c1d537c06013e4c9e1a20ef56320a8b84064328e/docs/reviews/2026-11-17-simplification.md#換版與回復)
+### 舊版狀態表轉換
+
+從使用 `agent_observations` 的版本升級時，新版 Server 會在 `process_states` 不存在時，從既有 job metadata 建立目前狀態，合入 `agent_observations` 後移除舊表。以下轉換均保留歷史 `jobs`。若新舊版本曾交錯寫入且未先還原舊表，先合併兩表中的 legacy agent 狀態，再重建 `process_states`。
+
+**回復到使用 `agent_observations` 的版本：**先停止新版 Server，在該 state 的 SQLite 資料庫執行下列 SQL，完成後再啟動舊版。
+
+```sql
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS agent_observations (
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    agent_id TEXT NOT NULL,
+    job_id TEXT NOT NULL REFERENCES jobs(id),
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    created REAL NOT NULL,
+    updated REAL NOT NULL,
+    PRIMARY KEY(task_id, agent_id)
+);
+INSERT OR REPLACE INTO agent_observations
+    (task_id, agent_id, job_id, status, exit_code, created, updated)
+SELECT task_id, process_id, job_id, status, exit_code, started_at, observed_at
+FROM process_states WHERE tool = 'subagent_get';
+COMMIT;
+```
+
+**從該舊版再次升級：**先停止舊版 Server，保留 `agent_observations`，在同一資料庫移除過時的目前狀態表：
+
+```sql
+BEGIN IMMEDIATE;
+DROP TABLE process_states;
+COMMIT;
+```
+
+再啟動新版 Server，由既有 migration 從 `jobs` 與 `agent_observations` 回填 `process_states`。
 
 ## 容量與保留期限
 
