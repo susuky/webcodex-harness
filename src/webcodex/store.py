@@ -486,7 +486,12 @@ class Store:
             if previous:
                 return self.task(previous["id"], owner)
         task, now = new_id(), time.time()
+        self.db.execute("BEGIN IMMEDIATE")
         with self.db:
+            # Windows clocks can share a tick. Remote lists only have timestamps and random IDs.
+            latest = self.one("SELECT created FROM tasks ORDER BY rowid DESC LIMIT 1")
+            if latest and now <= latest["created"]:
+                now = math.nextafter(latest["created"], math.inf)
             self.db.execute(
                 "INSERT INTO tasks(id,owner,runner,project,binding,title,created,updated,kind,request_id) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",

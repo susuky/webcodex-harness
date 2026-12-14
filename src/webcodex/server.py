@@ -659,12 +659,12 @@ TASK_WORK_TOOLS = REMOTE.keys() - {
     "workspace_info",
     "review_changes",
 }
-# The Server consumes this field before dispatch. Runner tool schemas stay unchanged.
+# Keep the server-only acknowledgement out of serialized Runner arguments and retry comparisons.
 for remote_tool in REMOTE.values():
     remote_tool.model = create_model(
         remote_tool.model.__name__,
         __base__=remote_tool.model,
-        instruction_id=(InstructionId | None, None),
+        instruction_id=(InstructionId | None, Field(default=None, exclude=True)),
     )
 LOCAL = definitions(TaskTools, remote=False)
 
@@ -1659,11 +1659,12 @@ class Service:
         client = self.config.clients[owner]
         if definition.permission not in client.permissions:
             raise ValueError("Tool is not permitted for this client")
-        args = definition.model.model_validate(arguments).model_dump()
+        validated = definition.model.model_validate(arguments)
+        args = validated.model_dump()
         local = TaskTools(self, owner, window)
         if name in LOCAL:
             return await getattr(local, name)(**args)
-        instruction_id = args.pop("instruction_id", None)
+        instruction_id = validated.instruction_id if name in REMOTE else None
         if name in PROJECT_OPERATIONS:
             self.check_project(owner, args["root"], "project")
             task = self.store.create_task(
@@ -1973,40 +1974,36 @@ def create_app(config: ServerConfig):
         "webcodex",
         version=__version__,
         instructions=(
-            "WebCodex supplies host coding, browser, and desktop tools; reasoning and subagents stay in "
-            "the host client. Prefer dedicated connectors/APIs first. For web UI work, prefer native "
-            "browser tools in background tabs, or use Playwright browser-tools (plugins_list -> "
-            "plugin_tools(plugin='browser-tools', server='browser') -> plugin_call). Use computer_* only "
-            "for native apps, OS dialogs, or steps browser tools cannot do, and never to bypass permissions.\n"
-            "Projects & tasks: Use projects_list -> work_on_project for existing projects, or "
-            "project_roots_list -> project_create/project_register -> task_create/work_on_project for new ones. "
-            "work_on_project already returns initial Git status and root AGENTS.md; read task AGENTS.md "
-            "and matching skills before editing. Use task_takeover for cross-conversation handoff and "
-            "preserve existing job_id/process_id instead of restarting commands. Use view_images before "
-            "view_image, run tests, call task_review before closeout, and save concise summary/plan via "
-            "task_update in the user's language (short Markdown bullets and backtick paths).\n"
-            "Shared task cards: When the user explicitly gives instructions for an existing task, save "
-            "their text using task_update(user_instruction=...), even when editing from another conversation. "
-            "Use progress fields for ordinary reports. On instruction_pending or instruction_required, "
-            "call the indicated task_get and follow all new user instructions before continuing or saving. "
-            "If the client lacks a conversation identity, include the returned instruction_id "
-            "in later work calls. Keep observing the same jobs and processes.\n"
-            "Waiting & quota rule (mandatory): Call task_present once per user-initiated turn that starts "
-            "or resumes sustained work. Long calls return job_id or process_id; use job_get/read_process "
-            "with long wait_seconds (20–30s) and keep calling job_get/read_process in the same turn until "
-            "the work finishes. Do independent work while waiting and give brief updates only on state "
-            "changes or after ~30s. NEVER end the turn, yield, or ask the user to send a 'continue' message "
-            "just because only waiting remains—even when the task card is connected. Check latest_execution "
-            "outcome and exit_code (job status succeeded only means the RPC returned).\n"
-            "Task card & continuation: Automatic messages default off; task_wait monitors existing jobs "
-            "without enabling automatic delivery. On an automatic continuation wake, call task_resume first "
-            "and stop if already_consumed=true. Do not auto-restart conversations on card inactivity; ask "
-            "ordinary questions in chat (request_user_input is CLI-only).\n"
-            "Prohibited workers & host errors: Every conversation is prohibited from starting Codex or "
-            "Work agents/workers via WebCodex (exec_command, write_stdin, scripts, plugins, MCP providers, "
-            "SDKs, or HTTP APIs). If the host blocks developer MCP execution, stop retrying and report "
-            "host execution blocked with Runner status unknown; only projects_list/project_roots_list "
-            "establishes Runner status."
+            "WebCodex provides tools. Reasoning and subagents stay in the host client. Prefer "
+            "dedicated connectors/APIs. For web UI use native background tabs, then Playwright "
+            "via plugins_list, plugin_tools(plugin='browser-tools', server='browser'), "
+            "plugin_call. Reserve computer_* for native apps, OS dialogs and necessary "
+            "non-browser steps. Never bypass permissions.\n"
+            "Use projects_list -> work_on_project for existing projects. For new ones use "
+            "project_roots_list -> project_create/project_register -> "
+            "task_create/work_on_project. work_on_project includes Git status and root AGENTS.md. "
+            "Read applicable instructions and skills before editing. Use task_takeover for "
+            "cross-conversation handoff. Use view_images before view_image. Test, call "
+            "task_review and save a concise summary/plan via task_update in the user's language.\n"
+            "Save explicit new directions for an existing task with "
+            "task_update(user_instruction=...), even from another conversation. Use progress "
+            "fields for reports. On instruction_pending or instruction_required, call task_get "
+            "and follow new instructions before working or saving. Without a conversation "
+            "identity, pass its instruction_id on later calls.\n"
+            "Call task_present once per user-initiated turn starting or resuming sustained work. "
+            "Reuse job_id/process_id. Poll job_get/read_process with wait_seconds of 20–30 in the "
+            "same turn until finished. Do independent work meanwhile. Give brief updates on "
+            "changes or after ~30s. NEVER end the turn, yield or request a 'continue' message "
+            "just because only waiting remains, even with a connected card. Check "
+            "latest_execution outcome and exit_code. Job success only confirms RPC completion.\n"
+            "Automatic messages default off. task_wait monitors jobs without enabling delivery. "
+            "On automatic wake call task_resume first and stop if already_consumed=true. Never "
+            "restart conversations for inactivity. Ask questions in chat (request_user_input is "
+            "CLI-only).\n"
+            "All conversations are prohibited from starting Codex or Work agents/workers via "
+            "WebCodex, including commands, scripts, plugins, MCP, SDKs and APIs. If the host "
+            "blocks developer MCPs, stop retrying and report host execution blocked with Runner "
+            "status unknown. Only projects_list/project_roots_list establish Runner status."
         ),
     )
 

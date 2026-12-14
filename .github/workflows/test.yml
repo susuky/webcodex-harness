@@ -16,7 +16,7 @@ jobs:
         os: [ubuntu-24.04, windows-2022]
         python: ['3.11', '3.12']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       WEBCODEX_TEST_SKILL_COMMIT: 41bbe19d1a1a7eaab5e7bb9050a417e5c6cffc8f
       FULL_PYTEST: ${{ matrix.python == '3.11' || github.event_name != 'push' || github.ref_type == 'tag' }}

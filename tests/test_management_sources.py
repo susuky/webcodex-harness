@@ -1709,6 +1709,14 @@ async def test_unfinished_and_completed_filters_intersect_archive_without_resurr
     )
 
 
+def test_task_creation_order_survives_a_shared_clock_tick(activity_service, monkeypatch):
+    service, first = activity_service
+    monkeypatch.setattr("webcodex.store.time.time", lambda: first["created"])
+    second = service.store.create_task("owner", "local/project", "Second")
+    third = service.store.create_task("owner", "local/project", "Third")
+    assert first["created"] < second["created"] < third["created"]
+
+
 @pytest.mark.parametrize("source", ["local", "windows"])
 async def test_navigation_terms_and_stable_order_before_pagination(activity_service, source):
     service, original = activity_service
