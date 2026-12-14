@@ -4,6 +4,33 @@ English | [Traditional Chinese](README.zh-TW.md)
 
 Connect an MCP client to repositories and desktop applications on your own machines. A self-hosted Server manages authentication and saved tasks; outbound Runners execute tools on the machines you register.
 
+## Design philosophy
+
+**Give the model the tools it needs, and let it decide how to use them.**
+
+WebCodex separates intelligence from execution infrastructure. The MCP client and its model own the reasoning loop: understanding goals, planning, choosing tools, coordinating native subagents, responding to results, and deciding how to verify the work. WebCodex provides the environment in which those decisions become observable actions.
+
+- **Tools over prescribed workflows.** Expose general-purpose capabilities instead of imposing a fixed planning, execution, and reflection loop.
+- **Model-driven decisions.** Keep task decomposition and problem-solving strategies in the client. As models improve, they can make better use of the same tools without rebuilding the reasoning layer in WebCodex.
+- **Real execution and durable state.** Preserve task identities, jobs, processes, and results independently of the conversation. Give the client access to actual files, command output, tests, and application state.
+- **User-controlled goals and access.** The user defines the objective, acceptance criteria, and authorized environments. The infrastructure handles authentication, permissions, execution, and observation.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    U["User: goals and acceptance criteria"] --> C["MCP client / LLM"]
+    C <-->|MCP tool calls and results| S["WebCodex Server"]
+    S <--> D[("SQLite: tasks, jobs and results")]
+    R["Runner on a registered machine"] <-->|Runner-initiated connection| S
+    R --> T["Files, Git, shell, tests, desktop and browser"]
+    V["Task center / task card"] <--> S
+```
+
+The Server authenticates clients, manages authorized projects and durable task state, and dispatches jobs to the appropriate Runner. Each Runner initiates its own connection, executes tools on its host, and reports results; it needs no inbound service. The task center and task card expose progress, outputs, and controls to the user.
+
+The reasoning loop stays in the MCP client, while execution and persistence stay in WebCodex. See [Architecture and execution contracts](docs/ARCHITECTURE.md) for the implementation details.
+
 ## What it does
 
 - Read, search and edit project files; use Git, commands, tests and interactive terminals.
