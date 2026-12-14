@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import socket
 import sqlite3
 import sys
 from pathlib import Path
@@ -47,6 +48,35 @@ def arguments(value: str) -> dict:
     if not isinstance(result, dict):
         raise ValueError("Tool arguments must be a JSON object")
     return result
+
+
+class _ServerSocket(socket.socket):
+    def send(self, data, flags=0):
+        try:
+            return super().send(data, flags)
+        except (BlockingIOError, InterruptedError):
+            # CPython's Windows selector pops the queued chunk before send().
+            # A zero-length write keeps the whole chunk queued for the next turn.
+            return 0
+
+
+class _WindowsServerLoop(asyncio.SelectorEventLoop):
+    def _make_socket_transport(self, sock, protocol, waiter=None, *, extra=None, server=None):
+        if server is not None:
+            sock = _ServerSocket(sock.family, sock.type, sock.proto, fileno=sock.detach())
+            sock.setblocking(False)
+        return super()._make_socket_transport(sock, protocol, waiter, extra=extra, server=server)
+
+
+def _serve_app(app, host: str, port: int):
+    if sys.platform == "win32":
+        # Only the HTTP server uses SelectorEventLoop. The Runner and bridge
+        # retain the native Windows loop, including subprocess support.
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, access_log=False))
+        with asyncio.Runner(loop_factory=_WindowsServerLoop) as runner:
+            runner.run(server.serve())
+    else:
+        uvicorn.run(app, host=host, port=port, access_log=False)
 
 
 def main():
@@ -137,7 +167,7 @@ def main():
             from .server import create_app
 
             config = load_config(args.config, ServerConfig)
-            uvicorn.run(create_app(config), host=config.host, port=config.port, access_log=False)
+            _serve_app(create_app(config), config.host, config.port)
         elif args.command == "runner":
             from .runner import run_runner
 
