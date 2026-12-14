@@ -306,10 +306,12 @@ async def test_real_mcp_coding_and_extension_loop(harness):
         )
         shell_result = await process_result(client, task_id, shell)
         assert shell_result["exit_code"] == 0 and "繁體中文 shell" in shell_result["output"]
+        # The one-character patch can land in the same timestamp second. Don't cache
+        # the intentionally broken module for the post-patch interpreter.
         before = await call(
             client,
             "exec_command",
-            {"task_id": task_id, "argv": [sys.executable, "-m", "pytest", "-q"]},
+            {"task_id": task_id, "argv": [sys.executable, "-B", "-m", "pytest", "-q"]},
         )
         assert (await process_result(client, task_id, before))["exit_code"] == 1
         file = (await call(client, "read_file", {"task_id": task_id, "path": "calc.py"}))["result"]

@@ -101,10 +101,13 @@ async def test_browser_plugin_through_real_mcp(tmp_path):
             assert {tool["name"] for tool in tools} == set(allowed)
             denied = await browse("browser_run_code_unsafe", {"code": "() => 1"}, error=True)
             assert denied.structuredContent["status"] == "failed"
-            await browse("browser_navigate", {"url": "file:///etc/passwd"}, error=True)
+            # Chromium commits its error page asynchronously after a blocked request.
+            # Use the second session for denials so it can't interrupt the form navigation.
+            await browse("browser_navigate", {"url": "file:///etc/passwd"}, task_id=two, error=True)
             blocked = await browse(
                 "browser_navigate",
                 {"url": origin.replace("127.0.0.1", "localhost") + "/browser.html"},
+                task_id=two,
                 error=True,
             )
             assert "allowed" in text(blocked).lower() or "blocked" in text(blocked).lower()
