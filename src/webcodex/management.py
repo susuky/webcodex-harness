@@ -13,9 +13,10 @@ from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
 from .config import identifier
-from .store import INTERNAL_OBSERVATION_PREFIXES, TaskArchived, require_unarchived
+from .store import INTERNAL_OBSERVATION_PREFIXES, TaskArchived, TaskCardChanged, require_unarchived
 
 PROCESS_FRESH_SECONDS = 90
+STATUS_CONFLICT_MESSAGE = "任務已更新，請重新整理。"
 
 
 def requested_status(body: dict) -> str:
@@ -371,18 +372,19 @@ class Management:
         require_unarchived(task)
         if task["kind"] != "coding":
             raise ValueError("專案管理紀錄需保持開啟")
-        # The local task_update path does not yield between reading and saving these notes.
         updated = await self.service.traced_call(
             owner,
             "task_update",
             {
                 "task_id": task_id,
                 "status": status,
-                "summary": task["summary"],
-                "plan": task["plan"],
+                "expected_updated": task["updated"],
+                "instruction_id": self.service.store.latest_task_instruction_id(task_id),
             },
             track_activity=True,
         )
+        if updated["status"] in {"conflict", "instruction_required"}:
+            raise TaskCardChanged()
         return {key: updated[key] for key in ("id", "status", "updated")}
 
     async def set_status(self, request):
@@ -399,6 +401,8 @@ class Management:
             updated = await self.update_status(owner, task_id, status)
         except TaskArchived:
             return JSONResponse({"error": "請先還原任務"}, 409)
+        except TaskCardChanged:
+            return JSONResponse({"error": STATUS_CONFLICT_MESSAGE}, 412)
         return JSONResponse(
             updated,
             headers={"Cache-Control": "no-store"},

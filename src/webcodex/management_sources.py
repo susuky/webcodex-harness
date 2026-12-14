@@ -17,11 +17,12 @@ from .config import identifier
 from .connections import REASONS, public_details, safe_details
 from .management import (
     PROCESS_FRESH_SECONDS,
+    STATUS_CONFLICT_MESSAGE,
     execution_freshness,
     requested_answer,
     requested_status,
 )
-from .store import INTERNAL_OBSERVATION_PREFIXES, TaskArchived
+from .store import INTERNAL_OBSERVATION_PREFIXES, TaskArchived, TaskCardChanged
 
 
 class SourceUnavailable(Exception):
@@ -1422,6 +1423,8 @@ class Sources:
                     return self.response({"error": "找不到任務，或來源尚未支援狀態更新"}, 404)
                 if response.status_code == 409:
                     return self.response({"error": "請先還原任務"}, 409)
+                if response.status_code == 412:
+                    return self.response({"error": STATUS_CONFLICT_MESSAGE}, 412)
                 if response.status_code == 400:
                     return self.response({"error": "來源無法更新這個任務的狀態"}, 400)
                 if not response.is_success:
@@ -1449,6 +1452,8 @@ class Sources:
             )
         except TaskArchived:
             return self.response({"error": "請先還原任務"}, 409)
+        except TaskCardChanged:
+            return self.response({"error": STATUS_CONFLICT_MESSAGE}, 412)
         except (SourceUnavailable, httpx.HTTPError, ValueError) as error:
             if source:
                 if not isinstance(error, SourceUnavailable):

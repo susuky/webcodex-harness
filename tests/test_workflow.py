@@ -97,16 +97,17 @@ async def test_mcp_resume_reports_failed_command_and_continues_one_process(tmp_p
                 == later["result"]["process_id"]
             )
 
-            await call(
-                client,
-                "task_update",
-                {
-                    "task_id": task,
-                    "status": "active",
-                    "summary": "已查明測試失敗，接續修復",
-                    "plan": [],
-                },
-            )
+            update = {"task_id": task, "status": "active", "summary": "已查明測試失敗，接續修復"}
+            async with harness.http() as cli:
+                conflict = await cli.post(
+                    "/api/call",
+                    json={
+                        "name": "task_update",
+                        "arguments": {**update, "expected_updated": resumed["created"]},
+                    },
+                )
+                assert conflict.status_code == 409 and conflict.json()["status"] == "conflict"
+            await call(client, "task_update", update)
             progress = (await call(client, "task_get", {"task_id": task}))["progress"]
             assert not progress["summary_stale"] and progress["state"] == "ready"
     finally:

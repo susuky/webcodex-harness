@@ -16,7 +16,7 @@ from mcp.server import Server
 from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, create_model
 from starlette.applications import Starlette
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
@@ -40,6 +40,8 @@ from .store import (
     RunnerCompletion,
     Store,
     TaskArchived,
+    TaskCardChanged,
+    TaskInstructionRequired,
     new_id,
     require_unarchived,
 )
@@ -114,6 +116,23 @@ TOOL_ACTIVITY = {
     "plugin_get_prompt": "讀取外掛提示",
     "plugin_disconnect": "結束外掛連線",
 }
+
+InstructionId = Annotated[
+    int,
+    Field(
+        gt=0,
+        le=2**63 - 1,
+        strict=True,
+        description="The instruction_id returned by task_get. Supply it when the client has no conversation identity.",
+    ),
+]
+
+
+def read_task_instructions(task_id: str) -> dict:
+    return {
+        "next_step": "The user added instructions. Read them with task_get and follow them before continuing or reporting progress.",
+        "next_action": {"tool": "task_get", "arguments": {"task_id": task_id}},
+    }
 
 
 class TaskTools:
@@ -233,7 +252,7 @@ class TaskTools:
 
     @tool()
     async def task_get(self, task_id: str) -> dict:
-        """Read recent task history and progress. Use task_takeover directly when taking over in this conversation."""
+        """Read the current task card, user instructions, and recent progress. Follow any user instructions before continuing. If the client has no conversation identity, carry the returned instruction_id in subsequent work calls."""
         task = self.task(task_id)
         task["jobs"] = self.store.rows(
             "SELECT id AS job_id,tool,status,created,updated FROM jobs WHERE task_id=? ORDER BY created DESC LIMIT 30",
@@ -258,6 +277,12 @@ class TaskTools:
         }
         if handoff:
             result["handoff"] = self.service.task_handoff(task, progress, observations=handoff_jobs)
+            instructions = self.store.task_instructions(task["id"], self.window)
+            if instructions:
+                instruction_id = instructions[-1]["id"]
+                result.update(user_instructions=instructions, instruction_id=instruction_id)
+                if self.window is not None:
+                    self.store.mark_instructions_read(task["id"], self.window, instruction_id)
         return result
 
     @tool()
@@ -472,17 +497,36 @@ class TaskTools:
     async def task_update(
         self,
         task_id: str,
-        status: Literal["active", "waiting", "completed"],
-        summary: Annotated[str, Field(max_length=32000)],
-        plan: Annotated[list[dict[str, str]], Field(max_length=50)],
+        status: Literal["active", "waiting", "completed"] | None = None,
+        summary: Annotated[str, Field(max_length=32000)] | None = None,
+        plan: Annotated[list[dict[str, str]], Field(max_length=50)] | None = None,
         handoff: dict[str, list[str]] | None = None,
+        expected_updated: Annotated[float, Field(allow_inf_nan=False)] | None = None,
+        user_instruction: Annotated[str, Field(min_length=1, max_length=32000)] | None = None,
+        instruction_id: InstructionId | None = None,
     ) -> dict:
-        """Save task status, summary (in user's language, Markdown bullets/paths), plan ({step, status}), and optional handoff."""
+        """Save the supplied status, summary, plan ({step, status}), or handoff keys.
+
+        When the user explicitly gives a new direction for this task, publish its text in
+        user_instruction. Send it alone to leave progress fields as they are. Repeat for each new
+        user direction. For ordinary reports use status, summary, plan, or handoff. For a version-checked
+        edit, pass expected_updated from the snapshot used to prepare it. Write in the user's language.
+        """
         task = self.task(task_id)
         require_unarchived(task)
         if task["kind"] != "coding":
             raise ValueError("Project management records stay open; update the coding task instead")
-        for step in plan:
+        if user_instruction is not None and not user_instruction.strip():
+            raise ValueError("User instructions require non-empty text")
+        if (
+            status is None
+            and summary is None
+            and plan is None
+            and not handoff
+            and user_instruction is None
+        ):
+            raise ValueError("Provide progress fields or a user instruction to update")
+        for step in plan or []:
             if (
                 set(step) != {"step", "status"}
                 or step["status"] not in {"pending", "in_progress", "completed"}
@@ -490,21 +534,36 @@ class TaskTools:
                 or len(step["step"]) > 2000
             ):
                 raise ValueError("Each plan step requires step and a valid status")
-        if handoff is not None:
-            if set(handoff) - {"changed_files", "validation", "issues", "next_steps"} or any(
+        if handoff and (
+            set(handoff) - {"changed_files", "validation", "issues", "next_steps"}
+            or any(
                 len(values) > 100 or any(len(value) > 2000 for value in values)
                 for values in handoff.values()
-            ):
-                raise ValueError(
-                    "Handoff supports changed_files, validation, issues and next_steps, up to 100 concise entries each"
-                )
-            with self.store.db:
-                self.store.db.execute(
-                    "INSERT INTO task_handoffs(task_id,snapshot,updated) VALUES (?,?,?) "
-                    "ON CONFLICT(task_id) DO UPDATE SET snapshot=excluded.snapshot,updated=excluded.updated",
-                    (task_id, json.dumps(handoff, ensure_ascii=False), time.time()),
-                )
-        task = self.store.update_task(task_id, self.owner, status, summary, plan)
+            )
+        ):
+            raise ValueError(
+                "Handoff supports changed_files, validation, issues and next_steps, up to 100 concise entries each"
+            )
+        try:
+            task = self.store.update_task(
+                task_id,
+                self.owner,
+                status,
+                summary,
+                plan,
+                handoff=handoff,
+                expected_updated=expected_updated,
+                window=self.window,
+                user_instruction=user_instruction,
+                instruction_id=instruction_id,
+            )
+        except TaskCardChanged:
+            return {
+                "task_id": task_id,
+                "status": "conflict",
+                "next_step": "The task progress changed. Read task_get and incorporate the latest edits before saving.",
+                "next_action": {"tool": "task_get", "arguments": {"task_id": task_id}},
+            }
         if status == "completed":
             self.service.continuations.cancel(task_id)
         return task
@@ -528,7 +587,10 @@ class TaskTools:
 
     @tool()
     async def job_get(
-        self, job_id: str, wait_seconds: Annotated[float, Field(ge=0, le=30)] = 0
+        self,
+        job_id: str,
+        wait_seconds: Annotated[float, Field(ge=0, le=30)] = 0,
+        instruction_id: InstructionId | None = None,
     ) -> dict:
         """Observe an existing durable job. Keep calling job_get/read_process (with long wait_seconds, e.g. 20–30s) in the same turn until finished; do not end the turn or ask the user to continue just because only waiting remains. Do independent work while waiting and reuse the same job/process instead of repeating commands."""
         job = self.store.job(job_id, self.owner)
@@ -540,10 +602,15 @@ class TaskTools:
             await self.service.wait_job_event(job_id, min(0.5, max(0, deadline - time.monotonic())))
             job = self.store.job(job_id, self.owner)
             task = self.task(job["task_id"])
+        self.service.route_waiting_job(job)
         if task["archived_at"] is not None:
             job.pop("next_action", None)
             job["next_step"] = "This task is archived. Restore it in the task center to continue."
-        self.service.route_waiting_job(job)
+        elif self.store.unread_instruction_id(task["id"], self.window, instruction_id):
+            job["instruction_pending"] = read_task_instructions(task["id"])
+            job["next_step"] = (
+                "Follow instruction_pending.next_action first, then resume observing the same job."
+            )
         return job
 
     @tool("write")
@@ -586,6 +653,19 @@ class TaskTools:
 
 
 REMOTE = definitions(Runtime, remote=True)
+TASK_WORK_TOOLS = REMOTE.keys() - {
+    "read_process",
+    "list_processes",
+    "workspace_info",
+    "review_changes",
+}
+# The Server consumes this field before dispatch. Runner tool schemas stay unchanged.
+for remote_tool in REMOTE.values():
+    remote_tool.model = create_model(
+        remote_tool.model.__name__,
+        __base__=remote_tool.model,
+        instruction_id=(InstructionId | None, None),
+    )
 LOCAL = definitions(TaskTools, remote=False)
 
 
@@ -1475,6 +1555,12 @@ class Service:
         self.diagnostics.record("tool.started", **fields)
         try:
             result = await self.call(owner, name, arguments, window=window)
+        except TaskInstructionRequired as error:
+            result = {
+                "task_id": error.task_id,
+                "status": "instruction_required",
+                **read_task_instructions(error.task_id),
+            }
         except asyncio.CancelledError:
             if activity_task:
                 self.observe_tool_activity(
@@ -1524,7 +1610,8 @@ class Service:
         native = payload.get("mcp_result")
         native = native if isinstance(native, dict) else {}
         is_error = (
-            result.get("status") in {"failed", "cancelled", "unknown"}
+            result.get("status")
+            in {"failed", "cancelled", "unknown", "conflict", "instruction_required"}
             or native.get("isError") is True
         )
         if track_activity and activity_task is None:
@@ -1576,6 +1663,7 @@ class Service:
         local = TaskTools(self, owner, window)
         if name in LOCAL:
             return await getattr(local, name)(**args)
+        instruction_id = args.pop("instruction_id", None)
         if name in PROJECT_OPERATIONS:
             self.check_project(owner, args["root"], "project")
             task = self.store.create_task(
@@ -1600,12 +1688,17 @@ class Service:
             self.config.max_pending_jobs,
             allow_completed=definition.permission == "read",
             defaulted_arguments=frozenset(args.keys() - arguments.keys()),
+            check_instructions=name in TASK_WORK_TOOLS,
+            window=window,
+            instruction_id=instruction_id,
         )
         if (request_id or "").startswith((*INTERNAL_OBSERVATION_PREFIXES, "takeover-review:")):
-            return await local.job_get(job["job_id"], wait_seconds=0.5)
+            return await local.job_get(
+                job["job_id"], wait_seconds=0.5, instruction_id=instruction_id
+            )
         runner = self.store.one("SELECT seen FROM runners WHERE id=?", (task["runner"],))
         if not runner or time.time() - runner["seen"] >= 15:
-            return await local.job_get(job["job_id"], wait_seconds=0)
+            return await local.job_get(job["job_id"], instruction_id=instruction_id)
         claim_deadline = time.monotonic() + 1.0
         while job["status"] == "queued" and time.monotonic() < claim_deadline:
             if local.task(task["id"])["archived_at"] is not None:
@@ -1615,7 +1708,7 @@ class Service:
             )
             job = self.store.job(job["job_id"], owner)
         if job["status"] == "queued":
-            return await local.job_get(job["job_id"], wait_seconds=0)
+            return await local.job_get(job["job_id"], instruction_id=instruction_id)
         if job["status"] == "running":
             if name == "read_process":
                 phase2 = min(31.0, float(args.get("wait_seconds") or 0) + 0.5)
@@ -1623,14 +1716,19 @@ class Service:
                 phase2 = min(22.0, max(5.0, (args.get("yield_time_ms", 2000) / 1000.0) + 2.0))
             else:
                 phase2 = 15.0
-            return await local.job_get(job["job_id"], wait_seconds=phase2)
-        return await local.job_get(job["job_id"], wait_seconds=0)
+            return await local.job_get(
+                job["job_id"], wait_seconds=phase2, instruction_id=instruction_id
+            )
+        return await local.job_get(job["job_id"], instruction_id=instruction_id)
 
 
 def mcp_result(result: dict) -> types.CallToolResult:
     native = (result.get("result") or {}).get("mcp_result")
     content = []
-    error = result.get("status") in {"failed", "cancelled", "unknown"}
+    status = result.get("status")
+    error = status in {"failed", "cancelled", "unknown", "conflict", "instruction_required"}
+    if status in {"conflict", "instruction_required"}:
+        content.append(types.TextContent(type="text", text=result["next_step"]))
     if native:
         converted = types.CallToolResult.model_validate(native)
         error = error or converted.isError
@@ -1887,6 +1985,12 @@ def create_app(config: ServerConfig):
             "preserve existing job_id/process_id instead of restarting commands. Use view_images before "
             "view_image, run tests, call task_review before closeout, and save concise summary/plan via "
             "task_update in the user's language (short Markdown bullets and backtick paths).\n"
+            "Shared task cards: When the user explicitly gives instructions for an existing task, save "
+            "their text using task_update(user_instruction=...), even when editing from another conversation. "
+            "Use progress fields for ordinary reports. On instruction_pending or instruction_required, "
+            "call the indicated task_get and follow all new user instructions before continuing or saving. "
+            "If the client lacks a conversation identity, include the returned instruction_id "
+            "in later work calls. Keep observing the same jobs and processes.\n"
             "Waiting & quota rule (mandatory): Call task_present once per user-initiated turn that starts "
             "or resumes sustained work. Long calls return job_id or process_id; use job_get/read_process "
             "with long wait_seconds (20–30s) and keep calling job_get/read_process in the same turn until "
@@ -2047,13 +2151,17 @@ def create_app(config: ServerConfig):
 
     async def api_call(request):
         body = await request.json()
+        result = await service.traced_call(
+            request.state.owner,
+            body["name"],
+            body.get("arguments", {}),
+            diagnostic_context={"http_id": getattr(request.state, "http_id", None)},
+        )
         return JSONResponse(
-            await service.traced_call(
-                request.state.owner,
-                body["name"],
-                body.get("arguments", {}),
-                diagnostic_context={"http_id": getattr(request.state, "http_id", None)},
-            )
+            result,
+            status_code=409
+            if result.get("status") in {"conflict", "instruction_required"}
+            else 200,
         )
 
     async def register(request: Request):

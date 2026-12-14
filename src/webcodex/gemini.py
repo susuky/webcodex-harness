@@ -242,7 +242,10 @@ def adapt_result(payload):
             "Use task_takeover only when the user explicitly requests transferring task control "
             "to this conversation. Read project instructions before editing. "
             "For active work, poll the same job_id or process_id with job_get or read_process. "
-            "Check the command exit code and save the result with task_update. "
+            "Use task_update(user_instruction=...) for explicit new directions from the user. "
+            "On instruction_pending or instruction_required, read task_get, follow the new "
+            "instructions, and supply its instruction_id in the next work or progress call. "
+            "Check command exit codes before saving progress with task_update. "
             "Do not start Codex or Work workers through WebCodex."
         )
     return payload

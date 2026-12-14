@@ -13,6 +13,7 @@ description: 使用 WebCodex 開始工作、續接原任務、跨對話接手或
 - 使用者要求延續原工作：已知 ID 就用 `task_get(task_id)`；未知時以 `task_list` 找到對應目標，再讀 `task_get`。同一客戶身分（owner）及現行專案權限內才能續接；跨帳號需另行授權。
 - 封存任務可用 `task_list(include_archived=true)` 查找歷史。須從任務中心還原後才能接手或送出新工具工作。
 - 使用者要求換到目前對話接手時，直接呼叫 `task_takeover(task_id)`，使用它回傳的 `handoff` 和 `progress` 接續，依 `next_action` 顯示工作卡。需要查找 ID 時用 `task_list`。接手會撤回舊卡片的發訊權，原有命令繼續執行，自動訊息保持關閉。
+- 使用者透過目前對話給其他任務新指令時，以該任務的 `task_id` 呼叫 `task_update(user_instruction=...)`。每則新指令各發布一次。一般進度直接更新對應欄位。收到 `instruction_pending` 或 `instruction_required` 時，用 `task_get` 讀取並採用最新使用者指令，沿用原 job／process ID。沒有對話識別碼時，將回傳的 `instruction_id` 傳給後續的工作與進度回報。
 
 續接時沿用原 `task_id`、`job_id` 與 `process_id`。queued/running job 用 `job_get`；已有程序用 `read_process`／`write_stdin`。從實際輸出與交接的下一步繼續，`progress` 優先於可能過時的 summary／plan。不要另開替代任務或重跑仍在執行的命令；遺失回應時查原 job，重試同一請求沿用 `request_id`。
 

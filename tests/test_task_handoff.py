@@ -81,6 +81,172 @@ async def test_mcp_handoff_is_explicit_and_resumes_the_same_execution_once(harne
         assert len(harness.runner.processes.list(task)) == 1
 
 
+async def test_multiple_cross_conversation_instructions_pause_only_the_target_task(harness):
+    active = {"openai/session": "working-conversation"}
+    editor = {"openai/session": "editing-conversation"}
+    async with harness.mcp() as client, harness.mcp() as second:
+
+        async def call(name, arguments, *, other=False):
+            result = await (second if other else client).call_tool(
+                name, arguments, meta=editor if other else active
+            )
+            assert not result.isError, result
+            return result.structuredContent
+
+        task = await call("task_create", {"project": "local/project", "title": "Export audit"})
+        args = {"task_id": task["id"]}
+        other_task = await call(
+            "task_create", {"project": "local/project", "title": "Import audit"}, other=True
+        )
+        other_args = {"task_id": other_task["id"]}
+        view = {**args, "view_id": "1" * 32}
+        bound = await call("task_app", {**view, "action": "bind"})
+        view["generation"] = bound["control"]["generation"]
+        job = await call(
+            "exec_command",
+            {
+                **args,
+                "argv": [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    "import time\nfrom pathlib import Path\nprint('exporting')\n"
+                    "while not Path('finish-export').exists(): time.sleep(0.01)\nprint('exported')",
+                ],
+                "yield_time_ms": 250,
+            },
+        )
+        release = harness.repo / "finish-export"
+        try:
+            async with asyncio.timeout(10):
+                while job["status"] in {"queued", "running"}:
+                    job = await call("job_get", {"job_id": job["job_id"], "wait_seconds": 1})
+            process = job["result"]["process_id"]
+            waiting = await call(
+                "task_wait", {**args, "job_ids": [job["job_id"]], "request_id": "audit-export"}
+            )
+            await call("task_update", {**args, "summary": "等待匯出結果"}, other=True)
+            assert "instruction_pending" not in await call("job_get", {"job_id": job["job_id"]})
+            ordinary = await call("task_update", {**args, "status": "waiting"})
+            assert ordinary["summary"] == "等待匯出結果"
+            first = await call(
+                "task_update",
+                {**args, "user_instruction": "補驗含日文檔名的匯出"},
+                other=True,
+            )
+            followup = await call(
+                "task_update",
+                {**args, "user_instruction": "也要驗證原始檔案有保留"},
+                other=True,
+            )
+            assert first["updated"] == followup["updated"] == ordinary["updated"]
+            await call("task_get", args, other=True)
+            other_update = await call(
+                "task_update", {**other_args, "summary": "檢查匯入"}, other=True
+            )
+            assert other_update["summary"] == "檢查匯入"
+            card = await call("task_app", {**view, "action": "state"})
+            assert card["control"]["bound"] is True
+            rejected = await client.call_tool(
+                "task_update",
+                {**args, "status": "completed", "expected_updated": ordinary["updated"]},
+                meta=active,
+            )
+            assert (
+                rejected.isError and rejected.structuredContent["status"] == "instruction_required"
+            )
+            next_work = {
+                **args,
+                "path": "audit.txt",
+                "content": "export audit",
+                "request_id": "audit-report",
+            }
+            rejected = await client.call_tool("write_file", next_work, meta=active)
+            assert (
+                rejected.isError and rejected.structuredContent["status"] == "instruction_required"
+            )
+            assert not (harness.repo / "audit.txt").exists()
+            action = job["next_action"]
+            observed = await call(action["tool"], {**action["arguments"], "wait_seconds": 0})
+            assert observed["instruction_pending"]["next_action"] == {
+                "tool": "task_get",
+                "arguments": args,
+            }
+            assert observed["next_action"]["arguments"]["process_id"] == process
+
+            current = await call("task_get", args)
+            assert current["instruction_id"] == followup["instruction_id"]
+            assert current["user_instructions"] == [
+                {"id": first["instruction_id"], "instruction": "補驗含日文檔名的匯出"},
+                {"id": followup["instruction_id"], "instruction": "也要驗證原始檔案有保留"},
+            ]
+            assert current["status"] == "waiting"
+            assert current["continuation"]["wait"]["id"] == waiting["continuation"]["wait"]["id"]
+            assert current["continuation"]["wait"]["state"] == "watching"
+            assert current["continuation"]["controller"]["state"] == "owned"
+            written = await call("write_file", next_work)
+            assert written["status"] == "succeeded"
+            assert (harness.repo / "audit.txt").read_text() == "export audit"
+            saved = await call(
+                "task_update", {**args, "status": "active", "summary": "開始補驗匯出"}
+            )
+            assert saved["status"] == "active"
+
+            await call(
+                "task_update", {**args, "user_instruction": "驗證結果請留在報告"}, other=True
+            )
+            rejected = await client.call_tool(
+                "task_update", {**args, "summary": "匯出已完成"}, meta=active
+            )
+            assert (
+                rejected.isError and rejected.structuredContent["status"] == "instruction_required"
+            )
+            current = await call("task_get", args)
+            assert current["user_instructions"][-1]["instruction"] == "驗證結果請留在報告"
+            await call("task_update", {**other_args, "status": "completed"}, other=True)
+
+            release.touch()
+            result = observed
+            async with asyncio.timeout(10):
+                while "next_action" in result:
+                    action = result["next_action"]
+                    result = await call(action["tool"], {**action["arguments"], "wait_seconds": 1})
+            assert result["result"]["process_id"] == process
+            assert result["result"]["exit_code"] == 0
+            assert "instruction_pending" not in result
+            assert len(harness.runner.processes.list(task["id"])) == 1
+        finally:
+            release.touch(exist_ok=True)
+
+
+async def test_windowless_work_requires_instruction_version_from_the_card(harness):
+    async with harness.http() as client:
+
+        async def call(name, arguments):
+            return await client.post("/api/call", json={"name": name, "arguments": arguments})
+
+        task = (
+            await call("task_create", {"project": "local/project", "title": "Document review"})
+        ).json()
+        args = {"task_id": task["id"]}
+        await call("task_update", {**args, "user_instruction": "保留原始文件"})
+        instruction_id = (await call("task_get", args)).json()["instruction_id"]
+        write = {**args, "path": "notes.md", "content": "Review notes", "request_id": "save-review"}
+        blocked = await call("write_file", write)
+        assert blocked.status_code == 409 and blocked.json()["status"] == "instruction_required"
+        assert not (harness.repo / "notes.md").exists()
+        saved = await call("write_file", {**write, "instruction_id": instruction_id})
+        assert saved.raise_for_status().json()["status"] == "succeeded"
+        assert (harness.repo / "notes.md").read_text() == "Review notes"
+        await call("task_update", {**args, "user_instruction": "標記已審閱的章節"})
+        retry = await call("write_file", {**write, "instruction_id": instruction_id})
+        assert retry.json()["job_id"] == saved.json()["job_id"]
+        blocked = await call(
+            "task_update", {**args, "status": "completed", "instruction_id": instruction_id}
+        )
+        assert blocked.status_code == 409 and blocked.json()["status"] == "instruction_required"
+
+
 async def test_mcp_takeover_uses_one_snapshot_of_running_work(harness):
     async with harness.mcp() as client:
         task = (

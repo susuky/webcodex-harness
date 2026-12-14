@@ -71,10 +71,6 @@ class Continuations:
                 wait_id TEXT NOT NULL REFERENCES task_waits(id),
                 PRIMARY KEY(task_id,job_id)
             );
-            CREATE TABLE IF NOT EXISTS task_handoffs (
-                task_id TEXT PRIMARY KEY REFERENCES tasks(id),
-                snapshot TEXT NOT NULL, updated REAL NOT NULL
-            );
         """)
         with self.db:
             for table, column, declaration in (

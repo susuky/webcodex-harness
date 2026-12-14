@@ -217,6 +217,10 @@ WebCodex 依 Server 中的用戶端身分隔離任務。stdio bridge 使用 `cli
 
 接棒資料包含目標、修改檔案、驗證結果、未讀輸出、待處理問題與下一步。`task_update` 可保存 `handoff` 的 `changed_files`、`validation`、`issues`、`next_steps` 四個字串陣列。
 
+你可以請另一個對話用原 `task_id` 的 `task_update(user_instruction=...)` 發布新指令。每次發布都會加到同一張任務卡。原對話讀取命令結果時會收到 `instruction_pending`。若仍有未讀指令，新工作和進度回報會收到 `instruction_required`。依提示呼叫 `task_get` 讀完新指令後，沿用原任務及 job、process ID，按新指令繼續。一般進度使用 `status`、`summary`、`plan` 或 `handoff`。只傳入要改的欄位，需要檢查編輯版本時再傳 `expected_updated`。
+
+沒有對話識別碼的用戶端在 `task_get` 讀取指令後，於後續工作及進度回報帶上回傳的 `instruction_id`。每張卡各自追蹤已讀指令。
+
 同一任務只保留一位有效的卡片控制者，租期 120 秒。其他視窗顯示「其他視窗持有控制權」與更新時間；舊視窗關閉或租約失效後可在新視窗接手。接手會使舊通知失效，自動發訊回到關閉，原命令繼續執行。任務查詢與接棒需使用相同的 WebCodex 用戶端身分（owner），並保有原專案授權；跨 ChatGPT 帳號的連線方式見[換帳號後接續原任務](#換帳號後接續原任務)。
 
 ### 狀態與成果

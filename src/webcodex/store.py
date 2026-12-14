@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 import uuid
@@ -81,6 +82,16 @@ class TaskArchived(ValueError):
         super().__init__("Task is archived; restore it in the task center before continuing")
 
 
+class TaskCardChanged(ValueError):
+    """The saved task card has moved past the version being edited."""
+
+
+class TaskInstructionRequired(ValueError):
+    def __init__(self, task_id: str):
+        super().__init__("Read the user's instructions before continuing this task")
+        self.task_id = task_id
+
+
 def require_unarchived(task: dict):
     if task["archived_at"] is not None:
         raise TaskArchived()
@@ -116,6 +127,19 @@ class Store:
                 project TEXT NOT NULL, binding TEXT NOT NULL, title TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'active', summary TEXT NOT NULL DEFAULT '',
                 plan TEXT NOT NULL DEFAULT '[]', created REAL NOT NULL, updated REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS task_instructions (
+                id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+                instruction TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS instructions_by_task ON task_instructions(task_id,id);
+            CREATE TABLE IF NOT EXISTS task_instruction_reads (
+                task_id TEXT NOT NULL REFERENCES tasks(id), window_hash TEXT NOT NULL,
+                instruction_id INTEGER NOT NULL, PRIMARY KEY(task_id, window_hash)
+            );
+            CREATE TABLE IF NOT EXISTS task_handoffs (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+                snapshot TEXT NOT NULL, updated REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -477,15 +501,103 @@ class Store:
             raise ValueError("Task not found")
         return row
 
-    def update_task(self, task_id: str, owner: str, status: str, summary: str, plan: list) -> dict:
-        require_unarchived(self.task(task_id, owner))
+    def latest_task_instruction_id(self, task_id: str) -> int | None:
+        row = self.one(
+            "SELECT id FROM task_instructions WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        )
+        return row["id"] if row else None
+
+    def last_read_instruction_id(self, task_id: str, window: str | None) -> int:
+        if window is None:
+            return 0
+        row = self.one(
+            "SELECT instruction_id FROM task_instruction_reads WHERE task_id=? AND window_hash=?",
+            (task_id, window),
+        )
+        return row["instruction_id"] if row else 0
+
+    def task_instructions(self, task_id: str, window: str | None) -> list[dict]:
+        # Include the last directive seen so a repeated read can recover its text.
+        return self.rows(
+            "SELECT id,instruction FROM task_instructions WHERE task_id=? AND id>=? ORDER BY id",
+            (task_id, self.last_read_instruction_id(task_id, window)),
+        )
+
+    def mark_instructions_read(self, task_id: str, window: str, instruction_id: int):
         with self.db:
             self.db.execute(
-                "UPDATE tasks SET status=?, summary=?, plan=?, updated=? WHERE id=?",
-                (status, summary, json.dumps(plan), time.time(), task_id),
+                "INSERT INTO task_instruction_reads(task_id,window_hash,instruction_id) VALUES (?,?,?) "
+                "ON CONFLICT(task_id,window_hash) DO UPDATE SET instruction_id=excluded.instruction_id "
+                "WHERE excluded.instruction_id>task_instruction_reads.instruction_id",
+                (task_id, window, instruction_id),
             )
-            self.event(task_id, "task.updated", {"status": status})
-        return self.task(task_id, owner)
+
+    def unread_instruction_id(
+        self, task_id: str, window: str | None, instruction_id: int | None
+    ) -> int | None:
+        latest = self.latest_task_instruction_id(task_id)
+        if latest is None:
+            return None
+        if instruction_id is None:
+            instruction_id = self.last_read_instruction_id(task_id, window)
+        return latest if instruction_id != latest else None
+
+    def update_task(
+        self,
+        task_id: str,
+        owner: str,
+        status: str | None,
+        summary: str | None,
+        plan: list | None,
+        *,
+        expected_updated: float | None = None,
+        handoff: dict | None = None,
+        window: str | None = None,
+        user_instruction: str | None = None,
+        instruction_id: int | None = None,
+    ) -> dict:
+        self.db.execute("BEGIN IMMEDIATE")
+        with self.db:
+            task = self.task(task_id, owner)
+            require_unarchived(task)
+            if user_instruction is None and self.unread_instruction_id(
+                task_id, window, instruction_id
+            ):
+                raise TaskInstructionRequired(task_id)
+            if status is not None or summary is not None or plan is not None or handoff:
+                if expected_updated is not None and expected_updated != task["updated"]:
+                    raise TaskCardChanged()
+                updated = max(time.time(), math.nextafter(task["updated"], math.inf))
+                self.db.execute(
+                    "UPDATE tasks SET status=coalesce(?,status), summary=coalesce(?,summary), "
+                    "plan=coalesce(?,plan), updated=? WHERE id=?",
+                    (
+                        status,
+                        summary,
+                        json.dumps(plan) if plan is not None else None,
+                        updated,
+                        task_id,
+                    ),
+                )
+                if handoff:
+                    self.db.execute(
+                        "INSERT INTO task_handoffs(task_id,snapshot,updated) VALUES (?,?,?) "
+                        "ON CONFLICT(task_id) DO UPDATE SET "
+                        "snapshot=json_patch(task_handoffs.snapshot,excluded.snapshot), "
+                        "updated=excluded.updated",
+                        (task_id, json.dumps(handoff, ensure_ascii=False), updated),
+                    )
+                self.event(task_id, "task.updated", {"status": status or task["status"]})
+                task = self.task(task_id, owner)
+            if user_instruction is not None:
+                published = self.db.execute(
+                    "INSERT INTO task_instructions(task_id,instruction) VALUES (?,?)",
+                    (task_id, user_instruction),
+                ).lastrowid
+                self.event(task_id, "task.instruction_added", {"instruction_id": published})
+                task["instruction_id"] = published
+            return task
 
     def enqueue(
         self,
@@ -497,6 +609,9 @@ class Store:
         *,
         allow_completed: bool = False,
         defaulted_arguments: frozenset[str] = frozenset(),
+        check_instructions: bool = False,
+        window: str | None = None,
+        instruction_id: int | None = None,
     ) -> dict:
         encoded = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
         existing_job_id = None
@@ -528,6 +643,10 @@ class Store:
                         raise ValueError("request_id already belongs to a different call")
                     existing_job_id = old["id"]
             if existing_job_id is None:
+                if check_instructions and self.unread_instruction_id(
+                    task["id"], window, instruction_id
+                ):
+                    raise TaskInstructionRequired(task["id"])
                 if current["status"] == "completed" and not allow_completed:
                     raise ValueError("Task is completed; use task_update to reopen it first")
                 runner = self.one("SELECT * FROM runners WHERE id=?", (task["runner"],))

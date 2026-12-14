@@ -114,13 +114,13 @@ uv run webcodex call work_on_project --arguments '@args.json'
 
 [連線指南](CHATGPT.md) 提供 stdio bridge、ChatGPT 與 HTTPS 設定。
 
-離開前以 `task_update` 保存真實進度：
+離開前以 `task_update` 保存真實進度。若要檢查編輯版本，將讀取任務時取得的 `updated` 傳為 `expected_updated`。
 
 ```json
-{"task_id":"TASK_ID","status":"active","summary":"已修正加法並通過相關測試；下一步檢查其他呼叫端。","plan":[{"step":"修正加法","status":"completed"},{"step":"檢查呼叫端","status":"pending"}]}
+{"task_id":"TASK_ID","expected_updated":1796814000.123,"status":"active","summary":"已修正加法並通過測試，下一步檢查其他呼叫端。","plan":[{"step":"修正加法","status":"completed"},{"step":"檢查呼叫端","status":"pending"}]}
 ```
 
-下次透過 `task_list`／`task_get` 讀同一任務，從保存的摘要與紀錄接續；所有工作完成才設為 `completed`。
+如果收到 `conflict`（HTTP 409），使用 `task_get` 重新讀取卡片，納入其他對話的修改後再儲存。收到 `instruction_required` 時，讀取 `task_get` 回傳的 `user_instructions`，依指令繼續，並在後續工作及進度回報傳入回傳的 `instruction_id`。所有工作完成才設為 `completed`。
 
 ## 維運與故障排除
 
