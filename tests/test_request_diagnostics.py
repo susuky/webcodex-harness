@@ -21,7 +21,19 @@ SOURCE_ROOT = str(Path(__file__).resolve().parents[1] / "src")
 
 def records(harness):
     path = harness.config.state_dir / "diagnostics/server.jsonl"
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines(keepends=True) if line.endswith("\n")]
+
+
+async def wait_for_records(harness, predicate):
+    async with asyncio.timeout(5):
+        while True:
+            items = records(harness)
+            if predicate(items):
+                return items
+            await asyncio.sleep(0.02)
 
 
 async def test_bridge_and_server_share_trace_without_recording_payloads(harness, tmp_path):
@@ -50,7 +62,10 @@ async def test_bridge_and_server_share_trace_without_recording_payloads(harness,
             rejected = await client.call_tool("task_get", {"task_id": secret})
             assert rejected.isError
     bridge = [json.loads(line) for line in stderr.read_text().splitlines() if line.startswith("{")]
-    server = records(harness)
+    server = await wait_for_records(
+        harness,
+        lambda items: any(item["event"] == "tool.error" for item in items),
+    )
     created = next(
         item
         for item in server
@@ -137,7 +152,9 @@ async def test_http_rejections_and_bad_arguments_keep_only_metadata(harness):
         assert (await client.get("/api/tools")).status_code == 401
     async with harness.http() as client:
         assert (await client.post("/api/call", json={"name": secret})).status_code == 400
-    items = records(harness)
+    items = await wait_for_records(
+        harness, lambda rows: any(item.get("http_status") == 400 for item in rows)
+    )
     assert any(item.get("http_status") == 401 for item in items)
     assert any(item.get("http_status") == 400 for item in items)
     assert any(item.get("tool") == "unknown" and item["event"] == "tool.error" for item in items)
@@ -221,9 +238,15 @@ async def test_finish_delivery_diagnostics_are_logged_without_notification_token
         diagnostic_context={"rpc_id_hash": hash_id("private request ID")},
     )
     assert result["continuation"]["wait"]["state"] == "unknown"
+    items = await wait_for_records(
+        harness,
+        lambda rows: any(
+            item.get("action") == "finish" and item["event"] == "tool.completed" for item in rows
+        ),
+    )
     item = next(
         item
-        for item in records(harness)
+        for item in items
         if item.get("action") == "finish" and item["event"] == "tool.completed"
     )
     assert item["delivery_error"] == "rpc_error" and item["delivery_error_code"] == -32603

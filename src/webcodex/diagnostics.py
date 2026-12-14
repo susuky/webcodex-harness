@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import sqlite3
 import sys
@@ -19,6 +20,7 @@ from .config import private_dir
 
 _MAX_BYTES = 5 * 1024 * 1024
 _BACKUP_COUNT = 3
+_QUEUE_SIZE = 4096
 _EVENTS = {
     f"{kind}.{phase}"
     for kind in ("http", "tool", "resource", "discovery", "bridge")
@@ -161,6 +163,50 @@ class _PrivateRotatingFileHandler(RotatingFileHandler):
         pass
 
 
+class _BackgroundHandler(logging.Handler):
+    """Keep diagnostic I/O off request threads; discard excess best-effort logs."""
+
+    def __init__(self, sink: logging.Handler):
+        super().__init__()
+        self._sink = sink
+        self._records = queue.Queue(maxsize=_QUEUE_SIZE)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._write, name="webcodex-diagnostics", daemon=True
+        )
+        self._thread.start()
+
+    def emit(self, record):
+        if self._stop.is_set():
+            return
+        try:
+            self._records.put_nowait(record)
+        except queue.Full:
+            pass
+
+    def _write(self):
+        try:
+            while not self._stop.is_set() or not self._records.empty():
+                try:
+                    record = self._records.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                try:
+                    self._sink.handle(record)
+                except Exception:
+                    pass
+        finally:
+            self._sink.close()
+
+    def shutdown(self):
+        # logging.dictConfig closes registered handlers under its global lock.
+        # Only the Diagnostics owner may stop and join this worker.
+        with self.lock:
+            self._stop.set()
+        self._thread.join(timeout=2)
+        super().close()
+
+
 class Diagnostics:
     """Bounded request metadata; callers choose tool names from their known tool catalog."""
 
@@ -185,6 +231,8 @@ class Diagnostics:
                 pass
         handler = handler or _QuietStreamHandler()
         handler.setFormatter(logging.Formatter("%(message)s"))
+        if directory is not None:
+            handler = _BackgroundHandler(handler)
         self.logger.addHandler(handler)
 
     def record(self, event: str, **fields):
@@ -259,11 +307,14 @@ class Diagnostics:
 
     def close(self):
         for handler in self.logger.handlers[:]:
+            self.logger.removeHandler(handler)
             try:
-                handler.close()
+                if isinstance(handler, _BackgroundHandler):
+                    handler.shutdown()
+                else:
+                    handler.close()
             except Exception:
                 pass
-            self.logger.removeHandler(handler)
 
 
 class ConnectionMonitor:

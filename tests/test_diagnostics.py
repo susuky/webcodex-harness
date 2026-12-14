@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import stat
+import threading
 
 import pytest
 
@@ -14,6 +15,71 @@ from webcodex.diagnostics import Diagnostics, hash_id
 
 def records(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_slow_diagnostic_sink_does_not_block_producer(tmp_path, monkeypatch):
+    entered, release, produced = (threading.Event() for _ in range(3))
+    original = module._PrivateRotatingFileHandler.emit
+
+    def slow_emit(handler, record):
+        entered.set()
+        release.wait(5)
+        original(handler, record)
+
+    monkeypatch.setattr(module._PrivateRotatingFileHandler, "emit", slow_emit)
+    diagnostics = Diagnostics("server", tmp_path)
+
+    def produce():
+        diagnostics.record("tool.started", tool="projects_list")
+        diagnostics.record("tool.completed", tool="projects_list")
+        produced.set()
+
+    producer = threading.Thread(target=produce)
+    producer.start()
+    try:
+        assert entered.wait(2)
+        assert produced.wait(2), "The diagnostic sink blocked request logging"
+    finally:
+        release.set()
+        producer.join(5)
+        diagnostics.close()
+    assert [row["event"] for row in records(tmp_path / "server.jsonl")] == [
+        "tool.started",
+        "tool.completed",
+    ]
+
+
+def test_diagnostic_backlog_is_bounded(tmp_path, monkeypatch):
+    entered, release, produced = (threading.Event() for _ in range(3))
+    original = module._PrivateRotatingFileHandler.emit
+    monkeypatch.setattr(module, "_QUEUE_SIZE", 2)
+
+    def slow_emit(handler, record):
+        entered.set()
+        release.wait(5)
+        original(handler, record)
+
+    monkeypatch.setattr(module._PrivateRotatingFileHandler, "emit", slow_emit)
+    diagnostics = Diagnostics("server", tmp_path)
+
+    def produce():
+        diagnostics.record("tool.started", tool="projects_list")
+        if not entered.wait(2):
+            return
+        for _ in range(20):
+            diagnostics.record("tool.completed", tool="projects_list")
+        produced.set()
+
+    producer = threading.Thread(target=produce)
+    producer.start()
+    try:
+        assert entered.wait(2)
+        assert produced.wait(2)
+    finally:
+        release.set()
+        producer.join(5)
+        diagnostics.close()
+    assert len(records(tmp_path / "server.jsonl")) == 3
 
 
 def test_safe_request_metadata_excludes_payloads_and_invalid_fields(tmp_path):
