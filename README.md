@@ -152,5 +152,5 @@ An independent Python implementation inspired by [yyjeqhc/webcodex](https://gith
 Third-party dependencies retain their respective licenses.
 
 ```less
-Copyright © 2026 Hao-Ping Lin (@susuky). All rights reserved.
+Copyright © 2026 Hao-Ping Lin (@susuky). Licensed under the MIT License.
 ```
