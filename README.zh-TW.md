@@ -152,5 +152,5 @@ uv run webcodex retention --days 30 --max-mib 1024 --save-policy
 第三方依賴保留各自的授權條款。
 
 ```less
-Copyright © 2026 Hao-Ping Lin (@susuky). All rights reserved.
+Copyright © 2026 Hao-Ping Lin (@susuky). Licensed under the MIT License.
 ```
