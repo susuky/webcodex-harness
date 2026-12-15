@@ -4,6 +4,10 @@
 
 讓 MCP 用戶端操作你電腦上的 repo 與桌面應用程式。自行架設的 Server 管理驗證與任務紀錄；Runner 主動連線，在你登記的電腦上執行工具。
 
+![WebCodex 儀表板：Ubuntu 與 Windows 的 36 個示範任務](docs/images/dashboard-demo.png)
+
+*儀表板預覽：全部使用虛構示範任務。*
+
 ## 設計哲學
 
 **把模型需要的工具交給它，讓模型自主決定如何使用。**

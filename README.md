@@ -4,6 +4,10 @@ English | [Traditional Chinese](README.zh-TW.md)
 
 Connect an MCP client to repositories and desktop applications on your own machines. A self-hosted Server manages authentication and saved tasks; outbound Runners execute tools on the machines you register.
 
+![WebCodex dashboard with 36 synthetic tasks across Ubuntu and Windows](docs/images/dashboard-demo.png)
+
+*Dashboard preview — synthetic demonstration tasks only.*
+
 ## Design philosophy
 
 **Give the model the tools it needs, and let it decide how to use them.**
