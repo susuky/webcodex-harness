@@ -46,7 +46,10 @@ class Definition:
             inputSchema=_strip_schema_titles(self.model.model_json_schema()),
             annotations=types.ToolAnnotations(
                 readOnlyHint=self.permission in {"read", "computer_observe"},
-                destructiveHint=self.permission not in {"read", "computer_observe"},
+                # Opening a workspace only adds a task/job record and invokes the
+                # fixed workspace_info reader. Its write permission is unchanged.
+                destructiveHint=self.permission not in {"read", "computer_observe"}
+                and (self.name, self.permission) != ("work_on_project", "write"),
                 idempotentHint=self.permission in {"read", "computer_observe"},
                 openWorldHint=self.permission
                 in {"execute", "git_write", "extensions", "computer_observe", "computer_control"},

@@ -199,7 +199,7 @@ class TaskTools:
         title: Annotated[str, Field(min_length=1, max_length=500)] | None = None,
         request_id: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
     ) -> dict:
-        """Start coding on project (or load existing task_id workspace). Reuse request_id on retries; follow next_action for task_present and workspace.next_action for Git/instructions. Use task_takeover for cross-conversation handoff."""
+        """Create or reopen a task record and inspect its workspace. This does not edit project files or run a caller-supplied command. Reuse request_id on retries; follow next_action for task_present and workspace.next_action for Git/instructions. Use task_takeover for cross-conversation handoff."""
         if "read" not in self.service.config.clients[self.owner].permissions:
             raise ValueError("Starting a workspace requires read permission")
         if task_id:

@@ -37,6 +37,40 @@ async def review(client, task_id, path=None):
     pytest.fail("Review did not finish")
 
 
+async def test_open_task_only_records_metadata_and_reads_its_workspace(harness):
+    marker = harness.repo / "keep.txt"
+    marker.write_text("unchanged", encoding="utf-8")
+    async with harness.mcp() as client:
+        specs = {spec.name: spec for spec in (await client.list_tools()).tools}
+        opening = specs["work_on_project"]
+        assert opening.annotations.readOnlyHint is False
+        assert opening.annotations.destructiveHint is False
+        assert opening.annotations.openWorldHint is False
+        assert opening.annotations.idempotentHint is False
+        assert {"command", "argv", "content"}.isdisjoint(opening.inputSchema["properties"])
+        for name in ("exec_command", "write_file", "apply_patch"):
+            assert specs[name].annotations.destructiveHint is True
+        assert specs["exec_command"].annotations.openWorldHint is True
+
+        opened = await call(client, "work_on_project", {"project": "local/project", "title": "Inspect"})
+        task_id = opened["task"]["id"]
+        reopened = await call(client, "work_on_project", {"task_id": task_id})
+        assert reopened["task"]["id"] == task_id
+        # Both operations enqueue only the fixed, read-only workspace inspection.
+        for record in (opened, reopened):
+            job = await call(client, "job_get", {"job_id": record["workspace"]["job_id"]})
+            assert job["tool"] == "workspace_info"
+        assert list(harness.repo.iterdir()) == [marker]
+        assert marker.read_text(encoding="utf-8") == "unchanged"
+
+    # The hint is descriptive, not authorization: write scope is still required.
+    harness.config.clients["reviewer"].permissions.discard("write")
+    async with harness.mcp("d" * 40) as limited:
+        denied = await call(limited, "work_on_project", {"project": "local/project"}, error=True)
+        assert "not permitted" in denied["error"].lower()
+        assert (await call(limited, "task_list"))["tasks"] == []
+
+
 async def test_each_user_turn_can_present_the_same_task_again(harness):
     async with harness.mcp() as client:
         specs = (await client.list_tools()).tools
