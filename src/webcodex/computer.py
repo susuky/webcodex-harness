@@ -230,6 +230,14 @@ def windows_text(text: str) -> None:
         )
 
 
+def _indicate_ui(window):
+    if os.name == "nt":
+        from .activity import indicate
+
+        windows_dpi_awareness()
+        indicate(windows_monitors(), window=window or {})
+
+
 class Computer:
     def __init__(self):
         # One physical desktop is shared by all projects. A thread lock remains held
@@ -253,6 +261,7 @@ class Computer:
             action, window, selector, max_depth=max_depth, max_nodes=max_nodes
         )
         with self.lock:
+            _indicate_ui(window)
             return run_request(request)
 
     def control_ui(
@@ -273,6 +282,7 @@ class Computer:
         )
         with self.lock:
             self.snapshot = None
+            _indicate_ui(window)
             return run_request(request)
 
     @staticmethod
@@ -393,6 +403,10 @@ class Computer:
                 raise ValueError("Unknown monitor_id; use computer_status to list current monitors")
             size = monitor["width"], monitor["height"]
             left, top = monitor["x"], monitor["y"]
+            if os.name == "nt" and sys.platform == "win32":
+                from .activity import indicate
+
+                indicate(monitors, monitor_id=monitor["id"])
             picture = grab.grab(
                 bbox=(left, top, left + size[0], top + size[1]),
                 **({"xdisplay": os.environ["DISPLAY"]} if sys.platform == "linux" else {}),
@@ -502,6 +516,19 @@ class Computer:
             if sys.platform == "darwin":
                 macos_desktop(control=True)
             api.failSafeCheck()
+            if os.name == "nt" and sys.platform == "win32":
+                import win32api
+                import win32gui
+
+                from .activity import indicate
+
+                points = [
+                    (args[k], args[k.replace("x", "y")]) for k in ("x", "start_x") if k in args
+                ]
+                target = monitor["id"]
+                if not points and (hwnd := win32gui.GetForegroundWindow()):
+                    target = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd, 2))["Device"]
+                indicate(monitors, monitor_id=target, points=points)
             self.snapshot = None  # Input can change the observed controls or focus.
             try:
                 if action == "move":
