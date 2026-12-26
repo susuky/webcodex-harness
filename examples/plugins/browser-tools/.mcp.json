@@ -26,6 +26,39 @@
         "browser_file_upload",
         "browser_close"
       ]
+    },
+    "browser-visible": {
+      "command": "${BROWSER_NODE}",
+      "args": [
+        "${PLUGIN_ROOT}/visible.cjs",
+        "${BROWSER_MCP_CLI}",
+        "${TASK_STATE_DIR}/artifacts",
+        "${BROWSER_ALLOWED_ORIGINS}"
+      ],
+      "allowedTools": [
+        "browser_navigate",
+        "browser_navigate_back",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_fill_form",
+        "browser_select_option",
+        "browser_press_key",
+        "browser_wait_for",
+        "browser_tabs",
+        "browser_evaluate",
+        "browser_take_screenshot",
+        "browser_console_messages",
+        "browser_network_requests",
+        "browser_file_upload",
+        "browser_close",
+        "browser_show",
+        "browser_handoff",
+        "browser_resume",
+        "browser_hover",
+        "browser_mouse_move_xy",
+        "browser_mouse_click_xy"
+      ]
     }
   }
 }

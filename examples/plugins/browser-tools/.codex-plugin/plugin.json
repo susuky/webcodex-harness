@@ -1,7 +1,7 @@
 {
   "name": "browser-tools",
   "version": "0.1.0",
-  "description": "Browse pages, fill forms and extract data in a separate browser for each task.",
+  "description": "Use browser for headless work or browser-visible for an isolated desktop session. Supply a short task name via sessionName on first navigation. Use browser_handoff for manual input. Wait for user approval before browser_resume.",
   "author": { "name": "Hao-Ping Lin" },
   "interface": {
     "displayName": "Browser Tools",

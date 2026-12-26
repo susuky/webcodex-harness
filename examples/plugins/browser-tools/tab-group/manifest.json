@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "WebCodex",
+  "version": "1.0",
+  "permissions": ["tabGroups"],
+  "background": {"service_worker": "group.js"}
+}
