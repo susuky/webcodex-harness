@@ -51,6 +51,10 @@ function Row($element, [bool]$isWindow = $false) {
         can_focus = [bool]($current.IsEnabled -and $current.IsKeyboardFocusable)
         can_set_text = [bool]($current.IsEnabled -and (-not $protected) -and ($null -ne $value) -and (-not $value.Current.IsReadOnly))
     }
+    if (-not $isWindow -and -not $protected) {
+        $method = [WebCodexSemanticNative]::BackgroundAction([IntPtr]$current.NativeWindowHandle)
+        if (($method -ne 'invoke' -or $role -eq 'button') -and $method -and $row['can_' + $method]) { $row.background_action = $method }
+    }
     if ($isWindow) {
         $ticks = (Get-Process -Id $current.ProcessId -ErrorAction Stop).StartTime.ToUniversalTime().Ticks
         $row.window_id = 'uia:' + $current.NativeWindowHandle + ':' + $current.ProcessId + ':' + $ticks
@@ -88,6 +92,7 @@ function ResolveWindow($windows, $selector, [bool]$truncated) {
 
 try {
     $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    Add-Type -AssemblyName System.Drawing
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
     Add-Type -AssemblyName UIAutomationClientsideProviders
@@ -113,6 +118,44 @@ public static class WebCodexSemanticNative {
     [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool GetUserObjectInformation(IntPtr handle, int index, System.Text.StringBuilder output, int length, out int needed);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder output, int length);
     [DllImport("user32.dll", EntryPoint="GetWindowLongW")] private static extern int GetWindowLong(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(
+        IntPtr hwnd, uint msg, IntPtr wp, string lp, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(
+        IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
+    public static string BackgroundAction(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return "";
+        var name = new System.Text.StringBuilder(256);
+        if (GetClassName(hwnd, name, 256) == 0) return "";
+        string kind = name.ToString().ToLowerInvariant();
+        if (kind == "edit" || kind.StartsWith("windowsforms10.edit.") || kind.StartsWith("richedit"))
+            return "set_text";
+        int style = GetWindowLong(hwnd, -16) & 15;
+        if ((kind == "button" || kind.StartsWith("windowsforms10.button.")) && (style <= 1 || style == 11))
+            return "invoke";
+        return "";
+    }
+    public static void Dispatch(IntPtr hwnd, string action, string text) {
+        IntPtr result;
+        if (action == "set_text") {
+            // WM_SETTEXT, no focus, clipboard or simulated keypresses.
+            if (SendMessageTimeout(hwnd, 12, IntPtr.Zero, text, 2, 3000, out result) == IntPtr.Zero
+                || result == IntPtr.Zero) throw new InvalidOperationException();
+        } else {
+            // Notify the parent of a push-button click (WM_COMMAND, BN_CLICKED).
+            IntPtr id = new IntPtr(GetDlgCtrlID(hwnd) & 0xffff);
+            if (SendMessageTimeout(GetParent(hwnd), 273, id, hwnd, 2, 3000, out result) == IntPtr.Zero)
+                throw new InvalidOperationException();
+        }
+    }
     public static bool IsPasswordWindow(IntPtr hwnd) {
         if (hwnd == IntPtr.Zero) return false;
         var name = new System.Text.StringBuilder(256);
@@ -145,7 +188,18 @@ public static class WebCodexSemanticNative {
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     $windowLimit = $(if ($request.action -eq 'windows') { [Math]::Min([int]$request.max_nodes, 200) } else { 200 })
-    $observed = ReadWindows $walker $root $windowLimit
+    if ($request.window.window_id -match '^uia:([0-9]+):[0-9]+:[0-9]+$') {
+        # Resolve an observed HWND directly, then recheck its PID, process start time and selector.
+        $hwnd = [IntPtr]([long]$Matches[1])
+        if (-not [WebCodexSemanticNative]::IsWindowVisible($hwnd) -or
+            [WebCodexSemanticNative]::GetAncestor($hwnd, 2) -ne $hwnd) {
+            Fail 'window_not_found' 'Window closed or hidden; list windows again'
+        }
+        $native = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        $observed = @{items=@(@{native=$native; row=(Row $native $true)}); truncated=$false}
+    } else {
+        $observed = ReadWindows $walker $root $windowLimit
+    }
     $windows = $observed.items
     $windowsTruncated = $observed.truncated
     if ($request.action -eq 'windows') {
@@ -153,6 +207,36 @@ public static class WebCodexSemanticNative {
     } else {
         $selectedWindow = ResolveWindow $windows $request.window $windowsTruncated
         $windowRow = $selectedWindow.row
+        if ($request.action -eq 'window_image') {
+            if ([WebCodexSemanticNative]::IsIconic($hwnd)) { Fail 'minimized' 'Restore the window before capture' }
+            $rect = [WebCodexSemanticNative+Rect]::new()
+            if (-not [WebCodexSemanticNative]::GetWindowRect($hwnd, [ref]$rect)) { Fail 'window_not_found' 'Window closed' }
+            $w = $rect.Right - $rect.Left
+            $h = $rect.Bottom - $rect.Top
+            $image = [Drawing.Bitmap]::new($w, $h)
+            $graphics = [Drawing.Graphics]::FromImage($image)
+            $dc = $graphics.GetHdc()
+            try { $ok = [WebCodexSemanticNative]::PrintWindow($hwnd, $dc, 2) }
+            finally { $graphics.ReleaseHdc($dc); $graphics.Dispose() }
+            if (-not $ok) { Fail 'capture_failed' 'Application did not render its window' }
+            $scale = [Math]::Min(1.0, 1600.0 / [Math]::Max($w, $h))
+            do {
+                $thumb = [Drawing.Bitmap]::new($image, [Math]::Max(1,[int]($w*$scale)), [Math]::Max(1,[int]($h*$scale)))
+                $stream = [IO.MemoryStream]::new()
+                $thumb.Save($stream, [Drawing.Imaging.ImageFormat]::Jpeg)
+                $width = $thumb.Width
+                $height = $thumb.Height
+                $data = [Convert]::ToBase64String($stream.ToArray())
+                $thumb.Dispose()
+                $stream.Dispose()
+                $scale *= 0.7
+            } while ($data.Length -gt 1000000)
+            $image.Dispose()
+            $result = @{ok=$true; backend='uia'; window=$windowRow; source_width=$w; source_height=$h;
+                width=$width; height=$height; mcp_result=@{content=@(@{type='image'; mimeType='image/jpeg'; data=$data})}}
+            [Console]::Out.Write(($result | ConvertTo-Json -Depth 12 -Compress))
+            return
+        }
         $queue = [System.Collections.Generic.Queue[object]]::new()
         $queue.Enqueue(@{native=$selectedWindow.native; depth=0; parent=$null})
         $nodes = [System.Collections.Generic.List[object]]::new()
@@ -198,24 +282,42 @@ public static class WebCodexSemanticNative {
                     Fail 'stale_element' 'Control changed; observe it again'
                 }
                 if (-not $current['can_' + $request.action]) { Fail 'unsupported_action' ('This control does not support ' + $request.action) @($current) }
-                switch ($request.action) {
-                    'invoke' {
-                        $pattern = Pattern $element ([System.Windows.Automation.InvokePattern]::Pattern)
-                        $script:dispatched = $true
-                        $pattern.Invoke()
+                $before = [WebCodexSemanticNative]::GetForegroundWindow()
+                $stop = $null
+                if ([Threading.EventWaitHandle]::TryOpenExisting('Local\WebCodexDesktopStopped', [ref]$stop) -and $stop.WaitOne(0)) {
+                    Fail 'stopped' 'Desktop control stopped by user'
+                }
+                if ($request.background) {
+                    $control = [IntPtr]$element.Current.NativeWindowHandle
+                    if ($current.background_action -ne $request.action -or
+                        [WebCodexSemanticNative]::GetAncestor($control, 2) -ne [IntPtr]$selectedWindow.native.Current.NativeWindowHandle) {
+                        Fail 'unsupported_background' 'Select a control with matching background_action' @($current)
                     }
-                    'focus' {
-                        $script:dispatched = $true
-                        $element.SetFocus()
+                    $script:dispatched = $true
+                    [WebCodexSemanticNative]::Dispatch($control, $request.action, [string]$request.text)
+                } else {
+                    switch ($request.action) {
+                        'invoke' {
+                            $pattern = Pattern $element ([System.Windows.Automation.InvokePattern]::Pattern)
+                            $script:dispatched = $true
+                            $pattern.Invoke()
+                        }
+                        'focus' {
+                            $script:dispatched = $true
+                            $element.SetFocus()
+                        }
+                        'set_text' {
+                            $pattern = Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
+                            $script:dispatched = $true
+                            $pattern.SetValue([string]$request.text)
+                        }
+                        default { Fail 'invalid_action' 'Unknown semantic desktop action' }
                     }
-                    'set_text' {
-                        $pattern = Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
-                        $script:dispatched = $true
-                        $pattern.SetValue([string]$request.text)
-                    }
-                    default { Fail 'invalid_action' 'Unknown semantic desktop action' }
                 }
                 $result = @{ok=$true; backend='uia'; action=$request.action; input_sent=$true; window=$windowRow; element=$current}
+                if ($request.background) {
+                    $result.foreground_changed = $before -ne [WebCodexSemanticNative]::GetForegroundWindow()
+                }
             }
         }
     }

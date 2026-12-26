@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$ResultPath)
+param([Parameter(Mandatory=$true)][string]$ResultPath, [switch]$Background)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
@@ -12,7 +12,16 @@ public static class FixtureDpi {
 }
 '@
 [void][FixtureDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
-$form=[Windows.Forms.Form]::new()
+if ($Background) {
+    Add-Type -ReferencedAssemblies System.Windows.Forms -WarningAction SilentlyContinue -TypeDefinition '
+public class BackgroundForm : System.Windows.Forms.Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+}
+'
+    $form=[BackgroundForm]::new()
+} else {
+    $form=[Windows.Forms.Form]::new()
+}
 $form.Text='WebCodex Semantic Fixture ' + $PID
 $form.Size=[Drawing.Size]::new(430,340)
 $form.AutoScaleMode=[Windows.Forms.AutoScaleMode]::Dpi

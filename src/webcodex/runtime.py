@@ -828,13 +828,13 @@ class Runtime:
     @tool("computer_observe")
     async def computer_ui_observe(
         self,
-        action: Literal["windows", "tree", "find"],
+        action: Literal["windows", "tree", "find", "window_image"],
         window: dict[str, str | int] | None = None,
         selector: dict[str, str | int] | None = None,
         max_depth: Annotated[int, Field(ge=1, le=20)] = 6,
         max_nodes: Annotated[int, Field(ge=1, le=1000)] = 200,
     ) -> dict:
-        """Inspect native Windows UIA or Ubuntu AT-SPI windows/controls (password values masked)."""
+        """Inspect native Windows UIA or Ubuntu AT-SPI windows/controls (password values masked). Windows window_image captures an exact non-minimized window by window_id without activating it."""
         return await asyncio.to_thread(
             self.computer.observe_ui,
             action,
@@ -853,14 +853,16 @@ class Runtime:
         text: Annotated[str, Field(max_length=4096)] | None = None,
         max_depth: Annotated[int, Field(ge=1, le=20)] = 12,
         max_nodes: Annotated[int, Field(ge=1, le=1000)] = 500,
+        background: bool = False,
     ) -> dict:
-        """Invoke, focus, or set text on a native control using exact window/control selectors from computer_ui_observe."""
+        """Invoke, focus, or set text on a native control using exact window/control selectors from computer_ui_observe. On Windows prefer background=true with the matching background_action from tree or find. It uses native control messages without moving the pointer or requesting focus. Check foreground_changed."""
         return await asyncio.to_thread(
             self.computer.control_ui,
             action,
             window=window,
             selector=selector,
             text=text,
+            background=background,
             max_depth=max_depth,
             max_nodes=max_nodes,
         )

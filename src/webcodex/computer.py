@@ -256,7 +256,7 @@ class Computer:
         from .semantic import OBSERVE_ACTIONS, run_request, validate_request
 
         if action not in OBSERVE_ACTIONS:
-            raise ValueError("Observation action must be windows, tree or find")
+            raise ValueError("Observation action must be windows, tree, find or window_image")
         request = validate_request(
             action, window, selector, max_depth=max_depth, max_nodes=max_nodes
         )
@@ -272,14 +272,19 @@ class Computer:
         text: str | None = None,
         max_depth: int = 12,
         max_nodes: int = 500,
+        background: bool = False,
     ) -> dict:
         from .semantic import CONTROL_ACTIONS, run_request, validate_request
 
+        if background and (os.name != "nt" or action == "focus"):
+            raise ValueError("Windows background control supports invoke and set_text without focus")
         if action not in CONTROL_ACTIONS:
             raise ValueError("Control action must be invoke, focus or set_text")
         request = validate_request(
             action, window, selector, text, max_depth=max_depth, max_nodes=max_nodes
         )
+        if background:
+            request["background"] = True
         with self.lock:
             self.snapshot = None
             _indicate_ui(window)

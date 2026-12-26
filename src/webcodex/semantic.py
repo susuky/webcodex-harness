@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .catalog import OutcomeUnknown
 
-OBSERVE_ACTIONS = {"windows", "tree", "find"}
+OBSERVE_ACTIONS = {"windows", "tree", "find", "window_image"}
 CONTROL_ACTIONS = {"invoke", "focus", "set_text"}
 SELECTOR_FIELDS = {"name", "role", "automation_id"}
 WINDOW_FIELDS = {"name", "pid", "window_id"}
@@ -48,7 +48,9 @@ def validate_request(
     )
     if action == "windows" and (window or selector):
         raise ValueError("windows does not accept window or selector")
-    if action == "tree" and selector:
+    if action == "window_image" and (sys.platform != "win32" or "window_id" not in window):
+        raise ValueError("window_image requires a Windows window_id from windows")
+    if action in {"tree", "window_image"} and selector:
         raise ValueError("Use find to filter controls by selector")
     if action == "set_text":
         if not isinstance(text, str) or len(text.encode("utf-8")) > 16384 or "\0" in text:
