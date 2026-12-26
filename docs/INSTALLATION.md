@@ -87,9 +87,9 @@ uv run python -c 'from getpass import getpass; from webcodex.management_auth imp
     "client_id": "viewer",
     "username": "operator",
     "password_hash": "<上一步產生的 scrypt 雜湊>",
-    "origins": ["http://ll1:8790"]
+    "origins": ["http://runner.example:8790"]
   },
-  "allowed_hosts": ["127.0.0.1", "localhost", "ll1"]
+  "allowed_hosts": ["127.0.0.1", "localhost", "linux-runner"]
 }
 ```
 
@@ -107,10 +107,10 @@ uv run python -c 'from getpass import getpass; from webcodex.management_auth imp
       "projects": [],
       "permissions": ["read"],
       "management_sources": {
-        "ll1": {
-          "label": "ll1 · Ubuntu",
+        "linux-runner": {
+          "label": "linux-runner · Ubuntu",
           "url": "http://127.0.0.1:8787",
-          "token": "<ll1 原用戶端 Token，至少 32 字元>"
+          "token": "<linux-runner 原用戶端 Token，至少 32 字元>"
         },
         "windows": {
           "label": "Windows",

@@ -113,7 +113,7 @@ Server 的 Bearer 驗證由 bridge 處理，接入後仍保持啟用。
 
 ### 連線名稱與執行位置
 
-ChatGPT 中的 `WebCodex ll1` 等名稱是連線標籤。連線指向 WebCodex Server；Server 再把工作交給任務所屬專案的 Runner。換一台電腦開啟 ChatGPT，仍會操作原本選定的 Runner。
+ChatGPT 中的 `WebCodex linux-runner` 等名稱是連線標籤。連線指向 WebCodex Server；Server 再把工作交給任務所屬專案的 Runner。換一台電腦開啟 ChatGPT，仍會操作原本選定的 Runner。
 
 | 情境 | 是否需要另一個外掛或連線 |
 | --- | --- |
