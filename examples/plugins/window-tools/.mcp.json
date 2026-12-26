@@ -1,0 +1,34 @@
+{
+  "mcpServers": {
+    "window": {
+      "command": "${WEBCODEX_PYTHON}",
+      "args": [
+        "-I",
+        "${PLUGIN_ROOT}/window_tools.py"
+      ],
+      "allowedTools": [
+        "window_observe",
+        "window_control"
+      ]
+    },
+    "isolated": {
+      "args": [
+        "-I",
+        "${PLUGIN_ROOT}/isolated.py",
+        "${WEBCODEX_VM_ROOT}",
+        "${WEBCODEX_FAT_LIB}",
+        "${TASK_STATE_DIR}/artifacts"
+      ],
+      "allowedTools": [
+        "desktop_start",
+        "desktop_screen",
+        "desktop_key",
+        "desktop_strokes",
+        "desktop_close",
+        "desktop_keys",
+        "desktop_export_drive"
+      ],
+      "command": "${WEBCODEX_PYTHON}"
+    }
+  }
+}

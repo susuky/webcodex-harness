@@ -1,0 +1,6 @@
+{
+  "name": "window-tools",
+  "version": "0.1.0",
+  "description": "Operate Windows apps in the background. Use server=window to inspect one window or invoke controls without moving the physical mouse. For drawing or arbitrary input without the host mouse use server=isolated, an offline disposable Windows VM. Capture results and close it when finished. Prefer browser-tools for websites. Use shared desktop input only when the user permits it.",
+  "mcpServers": "./.mcp.json"
+}
