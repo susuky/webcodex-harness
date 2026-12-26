@@ -227,7 +227,21 @@ COMMIT;
 
 ## 容量與保留期限
 
-每個 Runner 預設可同時執行 16 個程序。在 `runner.json` 將 `max_processes` 設成 `null`，下次啟動 Runner 時就會取消這個上限。
+Runner 預設不限同時執行的程序數。若要限制，在 `runner.json` 將 `max_processes` 設成 1 到 128 的整數。刪除這個欄位或設為 `null` 可取消限制。設定在下次啟動 Runner 時生效。
+
+### 只清理歷史圖片
+
+在 Server 主機執行下列命令，預覽已完成或已封存且最近 7 天沒有更新的任務中，可清理的 `view_image` 回傳圖。非預設安裝位置請加上 `--config-dir` 指向存放 `server.json` 的目錄。
+
+```bash
+uv run webcodex prune-images --days 7
+```
+
+加上 `--apply` 會永久移除符合條件的回傳圖，即使原圖已不存在。`--days 0` 涵蓋剛完成或封存的任務。清理保留路徑、圖片格式、工作狀態與時間，原始專案檔案、`view_images` 拼圖及其他工具輸出均保留。舊工作回傳清理提示，重新呼叫 `view_image` 會讀取專案內當前檔案。
+
+命令分批提交，可重複執行。`payload_bytes_saved` 是回傳內容減少的位元組數，SQLite 會重用空頁。此命令獨立於 `retention.json` 的容量政策。
+
+### 清理多種輸出與附件
 
 設定保留三十天、容量目標 1 GiB，先看預覽：
 

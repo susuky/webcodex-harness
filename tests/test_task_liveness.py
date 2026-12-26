@@ -780,3 +780,81 @@ async def test_card_keeps_observing_legacy_process_logs(
     assert (owner, name, arguments["process_id"]) == ("owner", "read_process", "legacy")
     assert arguments["cursor"] == 1234
     assert arguments["request_id"] == "card-observe:" + raw_job
+
+
+async def test_card_management_and_wait_share_one_observation(activity_service):
+    service, task = activity_service
+    store = service.store
+    task_id = task["id"]
+    first = store.enqueue(task, "exec_command", {}, None, 10)["job_id"]
+    store.claim("local", "instance", 1)
+    store.complete(
+        "local",
+        first,
+        "instance",
+        "succeeded",
+        {"process_id": first, "status": "running", "output": "start", "next_cursor": 5},
+    )
+    with store.db:
+        store.db.execute("UPDATE jobs SET updated=updated-11 WHERE id=?", (first,))
+    service.continuations.arm(task_id, [first], "monitor")
+    await service.observe_card_processes(task)
+    [read] = store.claim("local", "instance", 2)
+    assert read["arguments"]["cursor"] == 5
+    changes = store.db.total_changes
+    other = await Management(service).refresh_data("owner", {"task_id": task_id})
+    assert other["updates"][0]["job_id"] == read["id"]
+    await service.refresh_task_wait(task)
+    assert store.db.total_changes == changes
+    assert service.continuations.current(task_id)["state"] == "watching"
+    store.complete(
+        "local",
+        read["id"],
+        "instance",
+        "succeeded",
+        {
+            "process_id": first,
+            "status": "completed",
+            "exit_code": 0,
+            "cursor": 5,
+            "output": "stop",
+            "next_cursor": 9,
+        },
+    )
+    await service.refresh_task_wait(task)
+    wait = service.continuations.current(task_id)
+    assert wait["state"] == "ready"
+    assert json.loads(wait["jobs"]) == [read["id"]]
+    assert store.claim("local", "instance", 2) == []
+    assert store.job(read["id"], "owner")["output_cursor"] == 5
+
+
+async def test_wait_empty_page_is_reused_until_runner_reports_exit(activity_service):
+    service, task = activity_service
+    store = service.store
+    task_id = task["id"]
+    job = store.enqueue(
+        task, "read_process", {"process_id": "work", "cursor": 10}, "card-observe:old", 10
+    )
+    [read] = store.claim("local", "instance", 1)
+    store.complete(
+        "local",
+        read["id"],
+        "instance",
+        "succeeded",
+        {"process_id": "work", "status": "running", "output": "", "cursor": 10, "next_cursor": 10},
+    )
+    service.continuations.arm(task_id, [job["job_id"]], "monitor")
+    before = store.db.total_changes
+    for _ in range(3):
+        await service.refresh_task_wait(task)
+    assert store.db.total_changes == before
+    with store.db:
+        store.db.execute(
+            "UPDATE process_states SET status='completed',exit_code=0 WHERE task_id=?",
+            (task_id,),
+        )
+    await service.refresh_task_wait(task)
+    [last] = store.claim("local", "instance", 1)
+    assert last["tool"] == "read_process"
+    assert last["arguments"]["cursor"] == 10

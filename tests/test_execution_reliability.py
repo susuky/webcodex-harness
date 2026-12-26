@@ -38,6 +38,24 @@ async def processes(tmp_path):
         await manager.close()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Unix Bash")
+async def test_search_without_path_and_shell_pipeline(processes):
+    project = processes.config.projects["project"]
+    (project / "file.txt").write_text("needle in file\n")
+    shell = ["bash", "--noprofile", "--norc", "-c"]
+    for key, argv, expected in [
+        ("direct", ["rg", "needle"], "file.txt:needle in file"),
+        ("search", [*shell, "rg needle | head"], "file.txt:needle in file"),
+        ("pipe", [*shell, "echo needle | rg needle"], "needle"),
+    ]:
+        await processes.start(key, "task", argv, project, 3)
+        await processes.wait(key, "task", 5)
+        result = processes.read(key, "task")
+        assert result["status"] == "completed"
+        assert result["output"].strip() == expected
+        assert not processes.active
+
+
 async def reap_test_children(manager, children):
     for child in children:
         if child.returncode is None:

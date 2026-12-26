@@ -614,7 +614,7 @@ class Runtime:
         timeout_seconds: Annotated[int | None, Field(ge=1)] = None,
         yield_time_ms: Annotated[int, Field(ge=0, le=20000)] = 2000,
     ) -> dict:
-        """Run a command using exactly one of argv or command (bash on Linux, PowerShell on Windows). Returns process_id and output cursor; continue with read_process/write_stdin. Codex/Work agents are prohibited."""
+        """Run a command using exactly one of argv or command (bash on Linux, PowerShell on Windows). Returns process_id and output cursor; continue with read_process. For interactive Bash commands use tty=true and write_stdin. Codex/Work agents are prohibited."""
         if (command is None) == (argv is None):
             raise ValueError("Supply exactly one of command or argv")
         if argv is not None:

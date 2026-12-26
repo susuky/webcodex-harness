@@ -12,6 +12,7 @@ from pathlib import Path
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from . import payloads
 from .config import identifier
 from .store import INTERNAL_OBSERVATION_PREFIXES, TaskArchived, TaskCardChanged, require_unarchived
 
@@ -317,13 +318,37 @@ class Management:
                     # The browser may still have a task whose project grant was removed.
                     continue
                 tasks.append(self.describe(task))
+        # The dashboard puts the selected task first in a batched refresh.
+        detail_id = task_id or (task_ids[0] if task_ids else None)
+        tails = {}
+        if (
+            tasks
+            and tasks[0]["id"] == detail_id
+            and tasks[0]["runner_online"]
+            and not tasks[0]["archived"]
+        ):
+            store = self.service.store
+            visible = [p["process_id"] for p in tasks[0]["processes"][:20]]
+            if visible:
+                for row in store.rows(
+                    "SELECT job_id,process_id,bytes FROM process_tails WHERE task_id=? AND bytes>0 "
+                    f"AND process_id IN ({','.join('?' for _ in visible)})",
+                    (detail_id, *visible),
+                ):
+                    if (
+                        row["bytes"]
+                        > store.process_output_cursors(detail_id, row["process_id"])[
+                            "confirmed_end"
+                        ]
+                    ):
+                        tails[row["job_id"]] = row["bytes"]
         candidates = sorted(
             (
                 (task, p)
                 for task in tasks
                 if task["runner_online"] and not task["archived"]
                 for p in task["processes"]
-                if p["status"] == "running"
+                if p["status"] == "running" or p["job_id"] in tails
             ),
             key=lambda pair: self.observed.get((owner, pair[1]["process_id"]), 0),
         )
@@ -345,6 +370,7 @@ class Management:
                         process["job_id"],
                         request_prefix="manage-observe:",
                         max_bytes=16384,
+                        tail_bytes=tails.get(process["job_id"], 0),
                     )
                     updates.append(
                         {
@@ -476,19 +502,26 @@ class Management:
         for process in result["processes"][:20]:
             # A later observation may be empty. Show the most recent non-empty output too.
             jobs = self.service.store.rows(
-                "SELECT result,updated FROM jobs WHERE task_id=? AND process_id=? "
+                "SELECT recent.result,recent.updated,p.body FROM ("
+                "SELECT result,updated FROM jobs WHERE task_id=?1 AND process_id=?2 "
                 "AND status='succeeded' AND process_id IS NOT NULL "
                 "AND tool IN ('exec_command','read_process','cancel_process','skill_run','search_files') "
                 "AND CASE WHEN json_valid(result) THEN "
                 "json_type(result,'$.output')='text' AND json_extract(result,'$.output')!='' "
-                "ELSE 0 END ORDER BY updated DESC,id DESC LIMIT 12",
+                "OR json_extract(result,'$.output.job_id')=jobs.id "
+                "ELSE 0 END ORDER BY updated DESC,id DESC LIMIT 12) recent "
+                "LEFT JOIN payload_refs r ON r.job_id=json_extract(recent.result,'$.output.job_id') "
+                "LEFT JOIN payloads p ON p.id=r.payload_id AND p.task_id=?1 AND p.process_id=?2",
                 (task["id"], process["process_id"]),
             )
             pages = []
             removed_output = ""
             for job in jobs:
                 payload = json.loads(job["result"])
+                payloads.restore(payload, job["body"], "read_process")
                 output = payload["output"]
+                if not isinstance(output, str):
+                    continue
                 if payload.get("retention"):
                     removed_output = removed_output or output
                     continue

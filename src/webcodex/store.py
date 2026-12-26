@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, ConfigDict, Field, ValidationError, model_validator
 
-from . import __version__
+from . import __version__, payloads
 from .config import StrictModel, identifier, private_dir
 
 PROCESS_STATUSES = {"running", "completed", "failed", "timed_out", "interrupted", "cancelled"}
@@ -68,6 +68,23 @@ class RunnerResult(StrictModel):
         if self.agent_id and self.status not in PROCESS_STATUSES:
             raise ValueError("A subagent result requires a valid status")
         return self
+
+
+PROCESS_PAGE = 128
+
+
+class FinishedProcess(StrictModel):
+    task_id: ResultIdentifier
+    process_id: ResultIdentifier
+    status: Literal["completed", "failed", "cancelled", "timed_out", "interrupted"]
+    output_bytes: Annotated[int, Field(ge=0, le=2**63 - 1)]
+    finished: Annotated[float, Field(ge=0, allow_inf_nan=False)]
+    exit_code: Annotated[int | None, Field(ge=-(2**63), le=2**63 - 1)]
+
+
+class ProcessSync(StrictModel):
+    after: Annotated[list[ResultIdentifier], Field(min_length=2, max_length=2)] | None = None
+    finished: list[FinishedProcess] = Field(default_factory=list, max_length=PROCESS_PAGE)
 
 
 class RunnerCompletion(StrictModel):
@@ -164,6 +181,7 @@ class Store:
                 question TEXT NOT NULL, answer TEXT, created REAL NOT NULL
             );
         """)
+        self.db.executescript(payloads.SCHEMA)
         # Keep added columns and their backfill atomic across interrupted startup.
         self.db.execute("BEGIN IMMEDIATE")
         self.db.execute(f"CREATE TABLE IF NOT EXISTS task_tool_activity ({_ACTIVITY_COLUMNS})")
@@ -266,6 +284,11 @@ class Store:
                     "FROM agent_observations"
                 )
                 self.db.execute("DROP TABLE agent_observations")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS process_tails ("
+            "task_id TEXT NOT NULL, process_id TEXT NOT NULL, job_id TEXT NOT NULL,"
+            "bytes INTEGER NOT NULL, PRIMARY KEY(task_id,process_id)) WITHOUT ROWID"
+        )
         self.db.execute(
             "CREATE INDEX IF NOT EXISTS recent_process_states ON process_states "
             "(task_id,started_at DESC,process_id)"
@@ -560,6 +583,7 @@ class Store:
         handoff: dict | None = None,
         window: str | None = None,
         user_instruction: str | None = None,
+        research: dict[str, str] | None = None,
         instruction_id: int | None = None,
     ) -> dict:
         self.db.execute("BEGIN IMMEDIATE")
@@ -570,9 +594,9 @@ class Store:
                 task_id, window, instruction_id
             ):
                 raise TaskInstructionRequired(task_id)
+            if expected_updated is not None and task["updated"] != expected_updated:
+                raise TaskCardChanged()
             if status is not None or summary is not None or plan is not None or handoff:
-                if expected_updated is not None and expected_updated != task["updated"]:
-                    raise TaskCardChanged()
                 updated = max(time.time(), math.nextafter(task["updated"], math.inf))
                 self.db.execute(
                     "UPDATE tasks SET status=coalesce(?,status), summary=coalesce(?,summary), "
@@ -595,6 +619,8 @@ class Store:
                     )
                 self.event(task_id, "task.updated", {"status": status or task["status"]})
                 task = self.task(task_id, owner)
+            if research:
+                self.event(task_id, "task.research", research)
             if user_instruction is not None:
                 published = self.db.execute(
                     "INSERT INTO task_instructions(task_id,instruction) VALUES (?,?)",
@@ -723,11 +749,13 @@ class Store:
     def job(self, job_id: str, owner: str) -> dict:
         row = self.one(
             "SELECT id,task_id,owner,runner,project,tool,status,result,approved,request_id,created,"
-            "updated FROM jobs WHERE id=? AND owner=?",
+            "updated, (SELECT body FROM payload_refs r JOIN payloads p ON p.id=r.payload_id "
+            "WHERE r.job_id=jobs.id) AS payload_body FROM jobs WHERE id=? AND owner=?",
             (job_id, owner),
         )
         if row is None:
             raise ValueError("Job not found")
+        body = row.pop("payload_body")
         row["job_id"] = row.pop("id")
         row["service"] = self.service
         row["outcome"] = row["status"]
@@ -756,6 +784,7 @@ class Store:
             row["next_step"] = "Saved result unavailable; do not replay."
             return row
         result = row["result"] or {}
+        payloads.restore(result, body, row["tool"])
         if row["status"] == "succeeded" and result.get("registered") is True:
             row["next_action"] = {
                 "tool": "work_on_project",
@@ -830,10 +859,15 @@ class Store:
             )
         ]
         processes = self.rows(
-            "SELECT job_id,tool,observed_at,started_at,process_id,status,exit_code "
-            "FROM process_states WHERE task_id=? ORDER BY started_at DESC,process_id LIMIT 100",
+            "SELECT p.job_id,p.tool,p.observed_at,p.started_at,p.process_id,p.status,p.exit_code,"
+            "tail.bytes AS synced_bytes FROM process_states p LEFT JOIN process_tails tail "
+            "ON p.task_id=tail.task_id AND p.process_id=tail.process_id AND p.job_id=tail.job_id "
+            "WHERE p.task_id=? ORDER BY p.started_at DESC,p.process_id LIMIT 100",
             (task_id,),
         )
+        for process in processes:
+            if process["synced_bytes"] is None:
+                del process["synced_bytes"]
         work = self.one(
             "SELECT count(*) AS running_count,min(observed_at) AS observed_at "
             "FROM process_states WHERE task_id=? AND status='running'",
@@ -846,11 +880,28 @@ class Store:
             "pending_jobs": pending,
             "pending_jobs_truncated": pending_count > len(pending),
             "process_observations": processes,
-            "latest_execution": self.job(processes[0]["job_id"], task["owner"])
+            "latest_execution": self.current_execution(processes[0], task["owner"])
             if include_output and processes
             else None,
             "work": work,
         }
+
+    def current_execution(self, process: dict, owner: str) -> dict:
+        job = self.job(process["job_id"], owner)
+        if "synced_bytes" in process and job["outcome"] == "running":
+            # Only overlay live progress; explicit job_get still replays its original observation.
+            result = job["result"]
+            cursor = job.get("output_cursor", result.get("next_cursor", 0))
+            unread = process["synced_bytes"] > cursor
+            result.update(status=process["status"], exit_code=process["exit_code"], has_more=unread)
+            result["total_bytes"] = max(result.get("total_bytes", 0), process["synced_bytes"])
+            job.update(outcome=process["status"], unread_output=unread)
+            if unread:
+                job["next_action"]["arguments"]["wait_seconds"] = 0
+            else:
+                job.pop("next_action", None)
+                job.pop("next_step", None)
+        return job
 
     def running_processes(self, task_id: str) -> list[dict]:
         """Read live processes directly, including those outside the recent detail page."""
@@ -861,7 +912,17 @@ class Store:
         )
 
     def observe_process(
-        self, task_id, process_id, job_id, tool, status, exit_code, started_at, observed_at
+        self,
+        task_id,
+        process_id,
+        job_id,
+        tool,
+        status,
+        exit_code,
+        started_at,
+        observed_at,
+        *,
+        has_more=False,
     ):
         updated = self.db.execute(
             "INSERT INTO process_states VALUES (?,?,?,?,?,?,?,?) "
@@ -874,6 +935,17 @@ class Store:
             "AND (process_states.tool!='subagent_get' OR excluded.tool='subagent_get'))",
             (task_id, process_id, job_id, tool, status, exit_code, started_at, observed_at),
         ).rowcount
+        if updated and tool in {"read_process", "cancel_process"} and status != "running":
+            if has_more:
+                self.db.execute(
+                    "UPDATE process_tails SET job_id=? WHERE task_id=? AND process_id=?",
+                    (job_id, task_id, process_id),
+                )
+            else:
+                self.db.execute(
+                    "DELETE FROM process_tails WHERE task_id=? AND process_id=?",
+                    (task_id, process_id),
+                )
         if not updated:
             # A delayed start can fill in the original start time without reopening the process.
             self.db.execute(
@@ -881,6 +953,45 @@ class Store:
                 "WHERE task_id=? AND process_id=? AND started_at>?",
                 (started_at, task_id, process_id, started_at),
             )
+
+    def sync_processes(self, runner: str, sync: ProcessSync) -> dict:
+        # The caller has just validated the polling instance. Update only the live
+        # projection: job results are historical observations and remain immutable.
+        if sync.finished:
+            now = time.time()
+            with self.db:
+                for p in sync.finished:
+                    updated = self.db.execute(
+                        "UPDATE process_states SET status=?,exit_code=?,observed_at=max(observed_at,?) "
+                        "WHERE task_id=? AND process_id=? AND status='running' "
+                        "AND tool!='subagent_get' AND EXISTS (SELECT 1 FROM tasks "
+                        "WHERE id=process_states.task_id AND runner=?) RETURNING job_id",
+                        (
+                            p.status,
+                            p.exit_code,
+                            min(now, p.finished),
+                            p.task_id,
+                            p.process_id,
+                            runner,
+                        ),
+                    ).fetchone()
+                    if updated:
+                        self.db.execute(
+                            "INSERT OR REPLACE INTO process_tails VALUES (?,?,?,?)",
+                            (p.task_id, p.process_id, updated[0], p.output_bytes),
+                        )
+        # Missing Runner rows must not starve later entries. Wrap on the final page.
+        checks = self.rows(
+            "SELECT p.task_id,p.process_id FROM process_states p INDEXED BY running_process_states "
+            "JOIN tasks t ON t.id=p.task_id WHERE p.status='running' AND t.runner=? "
+            "AND p.tool!='subagent_get' AND (p.task_id,p.process_id)>(?,?) "
+            "ORDER BY p.task_id,p.process_id LIMIT ?",
+            (runner, *(sync.after or ("", "")), PROCESS_PAGE),
+        )
+        after = None
+        if len(checks) == PROCESS_PAGE:
+            after = [checks[-1]["task_id"], checks[-1]["process_id"]]
+        return {"checks": checks, "after": after}
 
     def claim(self, runner_id: str, instance: str, limit: int) -> list[dict]:
         runner = self.one("SELECT * FROM runners WHERE id=?", (runner_id,))
@@ -950,15 +1061,17 @@ class Store:
             raise ValueError("Job does not belong to this Runner instance")
         if job["status"] in {"succeeded", "failed", "cancelled"}:
             return  # Acknowledgement retry; never rewrite an accepted result.
-        try:
-            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
-        except (ValueError, TypeError):
-            raise ValueError("Invalid Runner completion result or envelope") from None
         job = self.one("SELECT tool,task_id,created FROM jobs WHERE id=?", (job_id,))
         projection = completion.result
         observation = bool(projection.process_id and projection.status)
         observed = time.time()
         with self.db:
+            if status == "succeeded":
+                result = payloads.separate(self.db, job_id, job["task_id"], job["tool"], result)
+            try:
+                encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            except (ValueError, TypeError):
+                raise ValueError("Invalid Runner completion result or envelope") from None
             self.db.execute(
                 "UPDATE jobs SET status=?,result=?,process_id=?,process_status=?,process_exit_code=?,"
                 "updated=? WHERE id=?",
@@ -1002,6 +1115,7 @@ class Store:
                     projection.exit_code,
                     job["created"],
                     observed,
+                    has_more=bool(result.get("has_more")),
                 )
             self.event(job["task_id"], "job." + status, {"job_id": job_id})
         if self._on_job_change:

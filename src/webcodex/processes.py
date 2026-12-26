@@ -94,6 +94,38 @@ class Processes:
         self.active: dict[str, dict] = {}
         self.lock = asyncio.Lock()
 
+    async def finished_processes(self, checks: list[dict]) -> list[dict]:
+        requested = {
+            p["process_id"]: p["task_id"] for p in checks if p["process_id"] not in self.active
+        }
+        if not requested:
+            return []
+
+        def lookup():
+            path = self.directory / "processes.sqlite3"
+            with contextlib.closing(
+                sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+            ) as db:
+                db.row_factory = sqlite3.Row
+                rows = db.execute(
+                    "SELECT id AS process_id,task_id,status,exit_code,finished FROM processes "
+                    f"WHERE id IN ({','.join('?' for _ in requested)}) AND status!='running'",
+                    tuple(requested),
+                )
+                finished = []
+                for row in rows:
+                    if requested[row["process_id"]] != row["task_id"] or row["finished"] is None:
+                        continue
+                    log = self.directory / (row["process_id"] + ".log")
+                    try:
+                        size = log.stat().st_size
+                    except FileNotFoundError:
+                        size = 0
+                    finished.append(dict(row, output_bytes=size))
+                return finished
+
+        return await asyncio.to_thread(lookup)
+
     def row(self, process_id: str, task_id: str) -> dict:
         row = self.db.execute(
             "SELECT * FROM processes WHERE id=? AND task_id=?", (process_id, task_id)
@@ -144,12 +176,20 @@ class Processes:
 
                     launch = spawn(argv, cwd, child_env, tty)
                 else:
+                    # An open pipe makes pathless rg wait for input instead of searching cwd.
+                    program = Path(argv[0]).name
+                    if tty:
+                        stdin = slave
+                    elif program == "rg" or (program == "bash" and argv[-2:-1] == ["-c"]):
+                        stdin = asyncio.subprocess.DEVNULL
+                    else:
+                        stdin = asyncio.subprocess.PIPE
                     launch = asyncio.create_subprocess_exec(
                         *argv,
                         cwd=cwd,
                         env=child_env,
                         start_new_session=True,
-                        stdin=slave if tty else asyncio.subprocess.PIPE,
+                        stdin=stdin,
                         stdout=slave if tty else asyncio.subprocess.PIPE,
                         stderr=slave if tty else asyncio.subprocess.STDOUT,
                     )
@@ -456,6 +496,8 @@ class Processes:
                     f"Terminal accepted only {sent} bytes; do not repeat the full input"
                 )
         else:
+            if state["proc"].stdin is None:
+                raise ValueError("Standard input is closed. Use tty=true for interactive commands.")
             state["proc"].stdin.write(chars.encode())
             await asyncio.wait_for(state["proc"].stdin.drain(), 3)
             if eof:

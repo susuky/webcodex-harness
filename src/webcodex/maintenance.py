@@ -18,7 +18,7 @@ from pathlib import Path
 import httpx
 from pydantic import ValidationError
 
-from . import __version__
+from . import __version__, payloads
 from .config import RunnerConfig, ServerConfig, is_link, load_config, private_dir, server_url
 
 
@@ -397,6 +397,13 @@ def _compact_payload(raw: str, when: float) -> str:
     kept["retention"] = {"payload_removed_at": when, "original_bytes": len(raw.encode("utf-8"))}
     kept["has_more"] = False
     kept["output"] = "Output and attachments removed by the retention policy."
+    if isinstance(value.get("output"), dict) and "job_id" in value["output"]:
+        # Shared pages can remain live. Keep the tombstone smaller than the reference.
+        kept["retention"] = {"payload_removed_at": int(when)}
+        kept["output"] = "[removed]"
+        if "has_more" not in value:
+            kept.pop("has_more")
+        return json.dumps(kept, ensure_ascii=False, separators=(",", ":"))
     if "mcp_result" in value:
         kept["mcp_result"] = {"content": [{"type": "text", "text": kept["output"]}]}
     return json.dumps(kept, ensure_ascii=False)
@@ -453,17 +460,33 @@ def retention(
         with _readonly(server_db) as db:
             eligible_tasks = _retention_task_ids(db) - live_task_ids
             candidate_jobs = []
-            for jid, tid, size, has_retention, updated in db.execute(
-                "SELECT id,task_id,length(CAST(result AS BLOB)),"
+            attached = payloads.available(db)
+            # Charge each page once, to its newest reader: earlier removals leave the page live.
+            extra = (
+                "LEFT JOIN payload_refs AS r ON r.job_id=j.id "
+                "LEFT JOIN payloads AS p ON p.id=r.payload_id "
+                if attached
+                else ""
+            )
+            sizes = "r.payload_id, length(p.body)" if attached else "NULL, NULL"
+            newest = {}
+            for jid, tid, size, has_retention, updated, page, body_size in db.execute(
+                "SELECT j.id,j.task_id,length(CAST(result AS BLOB)),"
                 "CASE WHEN json_valid(result) THEN "
                 "json_type(result,'$.retention.payload_removed_at') IS NOT NULL END,"
-                "updated FROM jobs WHERE result IS NOT NULL"
+                f"updated,{sizes} FROM jobs j {extra} WHERE result IS NOT NULL"
             ):
+                if page is not None:
+                    if page not in newest:
+                        protected += body_size
+                        newest[page] = (updated, jid)
+                    else:
+                        newest[page] = max(newest[page], (updated, jid))
                 if tid not in eligible_tasks:
                     protected += size
-                elif not has_retention and size > 160:
-                    candidate_jobs.append((jid, tid, size, updated))
-            for jid, tid, original_size, updated in candidate_jobs:
+                elif not has_retention and (size > 160 or page is not None):
+                    candidate_jobs.append((jid, tid, size, updated, page, body_size))
+            for jid, tid, original_size, updated, page, body_size in candidate_jobs:
                 row = db.execute("SELECT result FROM jobs WHERE id=?", (jid,)).fetchone()
                 if not row or not isinstance(row[0], str):
                     protected += original_size
@@ -474,6 +497,9 @@ def retention(
                     protected += original_size
                     continue
                 saved = original_size - len(compact.encode("utf-8"))
+                if page is not None and newest[page] == (updated, jid):
+                    saved += body_size
+                    protected -= body_size
                 if saved > 0:
                     candidates.append(
                         {
@@ -535,7 +561,7 @@ def retention(
                             "task_id": tid,
                         }
                     )
-    candidates.sort(key=lambda c: c["time"])
+    candidates.sort(key=lambda c: (c["time"], c["id"]))
     total = protected + sum(c["bytes"] for c in candidates)
     target_bytes = policy["max_mib"] * 1024 * 1024
     cutoff = now - policy["days"] * 86400
@@ -566,6 +592,8 @@ def retention(
                     ).rowcount
                     if changed:
                         saved = len(row[0].encode("utf-8")) - len(compact.encode("utf-8"))
+                        if attached:
+                            saved += payloads.release(db, item["id"])
                         reclaimed += saved
                         pruned_jobs[item["id"]] = compact
                         db.execute(

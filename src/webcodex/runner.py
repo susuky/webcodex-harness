@@ -277,6 +277,7 @@ class Runner:
 
     async def run(self):
         registered = False
+        process_sync = {}
         delivery_task = None
         async with httpx.AsyncClient(
             base_url=self.config.server_url,
@@ -304,14 +305,28 @@ class Runner:
                                 "instance": self.instance,
                                 "limit": free,
                                 "supports_long_exec_yield": True,
+                                "process_sync": process_sync,
                             },
                         )
                         response.raise_for_status()
-                        for job in response.json()["jobs"]:
+                        poll = response.json()
+                        for job in poll["jobs"]:
                             if job["id"] not in self.active:
                                 self.active[job["id"]] = asyncio.create_task(
                                     self.execute_and_notify(job)
                                 )
+                        page = poll.get("process_sync")
+                        if page:
+                            process_sync = {"after": page["after"]}
+                            try:
+                                process_sync["finished"] = await self.processes.finished_processes(
+                                    page["checks"]
+                                )
+                            except (sqlite3.OperationalError, OSError) as error:
+                                # Leave unresolved rows in the next sweep without dropping the poll loop.
+                                logger.warning("Process sync deferred (%s)", type(error).__name__)
+                        else:
+                            process_sync = {}
                         if not free:
                             await asyncio.sleep(0.2)
                     except (httpx.HTTPError, ValueError, KeyError, OSError) as error:

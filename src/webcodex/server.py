@@ -25,7 +25,7 @@ from starlette.routing import Route
 
 from . import __version__
 from .catalog import definitions, tool
-from .config import MAX_PROJECTS, ServerConfig, identifier
+from .config import MAX_PROJECTS, ServerConfig, StrictModel, identifier
 from .connections import ConnectionHistory
 from .continuation import ACTIVE as ACTIVE_WAIT_STATES
 from .continuation import APP_MIME, APP_URI, Continuations, fingerprint
@@ -37,6 +37,7 @@ from .projects import PROJECT_OPERATIONS
 from .runtime import Runtime
 from .store import (
     INTERNAL_OBSERVATION_PREFIXES,
+    ProcessSync,
     RunnerCompletion,
     Store,
     TaskArchived,
@@ -133,6 +134,20 @@ def read_task_instructions(task_id: str) -> dict:
         "next_step": "The user added instructions. Read them with task_get and follow them before continuing or reporting progress.",
         "next_action": {"tool": "task_get", "arguments": {"task_id": task_id}},
     }
+
+
+ResearchLabel = Annotated[str, Field(min_length=1, max_length=160, pattern=r"\S")]
+
+
+class ResearchContext(StrictModel):
+    """Caller-reported context. Omit unknown values."""
+
+    ping_stack_version: ResearchLabel | None = None
+    strategy: ResearchLabel | None = None
+    model: ResearchLabel | None = None
+    reasoning_effort: ResearchLabel | None = None
+    validation: ResearchLabel | None = None
+    intervention: ResearchLabel | None = None
 
 
 class TaskTools:
@@ -362,7 +377,10 @@ class TaskTools:
         if task["status"] == "completed" or task["kind"] != "coding":
             raise ValueError("Only an unfinished coding task can wait for continuation")
         for job_id in job_ids:
-            if self.store.job(job_id, self.owner)["task_id"] != task_id:
+            if not self.store.one(
+                "SELECT 1 FROM jobs WHERE id=? AND owner=? AND task_id=?",
+                (job_id, self.owner, task_id),
+            ):
                 raise ValueError("Every waiting job must belong to this exact task")
         self.service.continuations.arm(task_id, job_ids, request_id, replace_wait_id)
         await self.service.refresh_task_wait(task)
@@ -504,6 +522,7 @@ class TaskTools:
         expected_updated: Annotated[float, Field(allow_inf_nan=False)] | None = None,
         user_instruction: Annotated[str, Field(min_length=1, max_length=32000)] | None = None,
         instruction_id: InstructionId | None = None,
+        research: ResearchContext | None = None,
     ) -> dict:
         """Save the supplied status, summary, plan ({step, status}), or handoff keys.
 
@@ -511,7 +530,12 @@ class TaskTools:
         user_instruction. Send it alone to leave progress fields as they are. Repeat for each new
         user direction. For ordinary reports use status, summary, plan, or handoff. For a version-checked
         edit, pass expected_updated from the snapshot used to prepare it. Write in the user's language.
+        Use research for known experiment settings, validation or human intervention only.
+        Omit unknown fields. Each report is timestamped separately.
         """
+        context = research.model_dump(exclude_none=True) if research else None
+        if context == {}:
+            raise ValueError("Provide at least one known research field")
         task = self.task(task_id)
         require_unarchived(task)
         if task["kind"] != "coding":
@@ -524,6 +548,7 @@ class TaskTools:
             and plan is None
             and not handoff
             and user_instruction is None
+            and research is None
         ):
             raise ValueError("Provide progress fields or a user instruction to update")
         for step in plan or []:
@@ -555,6 +580,7 @@ class TaskTools:
                 expected_updated=expected_updated,
                 window=self.window,
                 user_instruction=user_instruction,
+                research=context,
                 instruction_id=instruction_id,
             )
         except TaskCardChanged:
@@ -763,8 +789,17 @@ class Service:
             return
         jobs, ready = [], True
         watch_request = "watch:" + wait["id"] + ":"
-        for job_id in json.loads(wait["jobs"]):
-            job = self.store.job(job_id, task["owner"])
+        prior_jobs = json.loads(wait["jobs"])
+        for job_id in prior_jobs:
+            # Waiting for a group does not require reopening completed outputs or images.
+            job = self.store.one(
+                "SELECT id AS job_id,status,tool,request_id,updated,"
+                "CASE WHEN process_status='running' THEN result END AS result "
+                "FROM jobs WHERE id=? AND task_id=? AND owner=?",
+                (job_id, task["id"], task["owner"]),
+            )
+            if not job:
+                raise ValueError("Job not found")
             result = job.get("result") or {}
             process_id = None
             cursor = 0
@@ -793,8 +828,30 @@ class Service:
                     "AND tool='read_process' AND json_extract(arguments,'$.process_id')=?",
                     (task["owner"], task["id"], request_id, process_id),
                 )
+                if not existing and job["status"] == "succeeded":
+                    # A card or management refresh may already have read this page.
+                    existing = self.store.one(
+                        "SELECT j.id FROM process_states p JOIN jobs j ON j.id=p.job_id "
+                        "WHERE p.task_id=? AND p.process_id=? AND j.id!=? AND j.owner=? "
+                        "AND j.task_id=p.task_id AND j.tool='read_process' AND j.status='succeeded' "
+                        "AND json_extract(j.arguments,'$.cursor')=?",
+                        (task["id"], process_id, job_id, task["owner"], cursor),
+                    )
                 if existing:
                     job = self.store.job(existing["id"], task["owner"])
+                elif (
+                    result.get("cursor") == cursor
+                    and (job["request_id"] or "").startswith(INTERNAL_OBSERVATION_PREFIXES)
+                    and time.time() - job["updated"] < 10
+                    and self.store.one(
+                        "SELECT 1 FROM process_states WHERE task_id=? AND process_id=? "
+                        "AND job_id=? AND status='running'",
+                        (task["id"], process_id, job_id),
+                    )
+                ) or self.pending_observation(task["owner"], task["id"], process_id, cursor):
+                    # An empty page stays fresh for the card polling interval. A terminal
+                    # sync bypasses this check so the wait can collect the final page.
+                    ready = False
                 else:
                     job = await self.call(
                         task["owner"],
@@ -818,7 +875,19 @@ class Service:
                 )
             ):
                 ready = False
-        self.continuations.refresh(wait["id"], wait["jobs"], jobs, ready)
+        if ready or jobs != prior_jobs:
+            self.continuations.refresh(wait["id"], wait["jobs"], jobs, ready)
+
+    def pending_observation(self, owner: str, task_id: str, process_id: str, cursor: int):
+        return self.store.one(
+            "SELECT id AS job_id,status FROM jobs INDEXED BY pending_jobs "
+            "WHERE owner=? AND task_id=? AND status IN ('queued','pending_approval','running') "
+            "AND tool='read_process' AND (request_id GLOB 'card-observe:*' "
+            "OR request_id GLOB 'manage-observe:*' OR request_id GLOB 'watch:*') "
+            "AND json_extract(arguments,'$.process_id')=? AND json_extract(arguments,'$.cursor')=? "
+            "LIMIT 1",
+            (owner, task_id, process_id, cursor),
+        )
 
     async def request_process_observation(
         self,
@@ -829,6 +898,7 @@ class Service:
         *,
         request_prefix: str,
         max_bytes: int,
+        tail_bytes: int = 0,
     ) -> dict:
         request_id = request_prefix + previous_job_id
         attempt = self.store.one(
@@ -851,6 +921,10 @@ class Service:
             "FROM jobs WHERE id=?",
             (previous_job_id,),
         )["cursor"]
+        cursor = max(cursor, tail_bytes - max_bytes)
+        pending = self.pending_observation(owner, task_id, process_id, cursor)
+        if pending:
+            return pending
         return await self.call(
             owner,
             "read_process",
@@ -1272,11 +1346,12 @@ class Service:
                 observation = activity["latest_execution"]
             elif (
                 index < 5
+                or process.get("synced_bytes")
                 or process["status"] == "running"
                 or (meta and meta["has_more"])
                 or (meta and (meta["request_id"] or "").startswith(INTERNAL_OBSERVATION_PREFIXES))
             ):
-                observation = self.store.job(process["job_id"], task["owner"])
+                observation = self.store.current_execution(process, task["owner"])
             else:
                 observation = {}
             if handoff_jobs is not None and index < 5:
@@ -1660,10 +1735,10 @@ class Service:
         if definition.permission not in client.permissions:
             raise ValueError("Tool is not permitted for this client")
         validated = definition.model.model_validate(arguments)
-        args = validated.model_dump()
         local = TaskTools(self, owner, window)
         if name in LOCAL:
-            return await getattr(local, name)(**args)
+            return await getattr(local, name)(**dict(validated))
+        args = validated.model_dump()
         instruction_id = validated.instruction_id if name in REMOTE else None
         if name in PROJECT_OPERATIONS:
             self.check_project(owner, args["root"], "project")
@@ -2211,17 +2286,26 @@ def create_app(config: ServerConfig):
         limit = body.get("limit", 1)
         if type(limit) is not int or not 0 <= limit <= 32:
             raise ValueError("Invalid claim limit")
+        sync = None
+        if "process_sync" in body:
+            try:
+                sync = ProcessSync.model_validate(body["process_sync"], strict=True)
+            except ValidationError:
+                raise ValueError("Invalid process sync") from None
         deadline = time.monotonic() + 5
         while True:
             jobs = service.claim(request.state.owner, body["instance"], limit)
-            if jobs or not limit or time.monotonic() >= deadline:
+            if jobs or not limit or time.monotonic() >= deadline or (sync and sync.finished):
                 if body.get("supports_long_exec_yield") is not True:
                     for job in jobs:
                         if job["tool"] == "exec_command" and "yield_time_ms" in job["arguments"]:
                             # Dispatch a compatible copy; retries still use the saved request.
                             args = job["arguments"]
                             args["yield_time_ms"] = min(args["yield_time_ms"], 2000)
-                return JSONResponse({"jobs": jobs})
+                result = {"jobs": jobs}
+                if sync is not None:
+                    result["process_sync"] = service.store.sync_processes(request.state.owner, sync)
+                return JSONResponse(result)
             await service.wait_runner_event(
                 request.state.owner, min(0.5, max(0, deadline - time.monotonic()))
             )

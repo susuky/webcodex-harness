@@ -259,3 +259,134 @@ def test_doctor_reports_json_error_position_without_source_text(installation, mo
     assert failure["column"] > 0
     encoded = json.dumps(report)
     assert "private-location" not in encoded and "bad-secret-value" not in encoded
+
+
+def test_prune_images_preserves_other_results_and_rechecks_task(installation, monkeypatch):
+    from webcodex import image_retention
+
+    store = Store(installation / "server")
+    store.register("local", "instance", {"project": "b" * 64})
+    payload = {
+        "path": "lesson.jpg",
+        "mcp_result": {
+            "content": [{"type": "image", "mimeType": "image/jpeg", "data": "A" * 5000}]
+        },
+    }
+    ids = {}
+    tasks = {}
+    for label in ["done", "archived", "active", "reopened", "other", "recent", "missing"]:
+        task = store.create_task("owner", "local/project", label)
+        tasks[label] = task["id"]
+        tool = "view_images" if label == "other" else "view_image"
+        jid = store.enqueue(task, tool, {}, label, 20)["job_id"]
+        store.claim("local", "instance", 1)
+        result = {"mcp_result": {"content": None}} if label == "missing" else payload
+        store.complete("local", jid, "instance", "succeeded", result)
+        ids[label] = jid
+        if label not in ("active", "archived"):
+            store.update_task(task["id"], "owner", "completed", "done", [])
+    old = time.time() - 10 * 86400
+    with store.db:
+        store.db.execute("UPDATE jobs SET updated=?", (old,))
+        store.db.execute("UPDATE tasks SET updated=? WHERE id!=?", (old, tasks["recent"]))
+        store.db.execute("UPDATE tasks SET archived_at=? WHERE id=?", (old, tasks["archived"]))
+    database = installation / "server/state.sqlite3"
+    assert image_retention.prune_images(database, 7)["images"] == 3
+    assert store.job(ids["done"], "owner")["result"] == payload
+    original = image_retention._without_image
+
+    def reopen(raw, now, size):
+        store.update_task(tasks["reopened"], "owner", "active", "resume", [])
+        return original(raw, now, size)
+
+    monkeypatch.setattr(image_retention, "_without_image", reopen)
+    result = image_retention.prune_images(database, 7, apply=True)
+    assert result["images"] == 2
+    # The two 5,000-character Base64 strings now occupy 3,750 bytes each.
+    assert 7000 < result["payload_bytes_saved"] < 7500
+    assert store.db.execute("SELECT count(*) FROM payloads").fetchone()[0] == 3
+    for label, jid in ids.items():
+        job = store.job(jid, "owner")
+        if label in ("done", "archived"):
+            assert job["updated"] == old and job["status"] == "succeeded"
+            assert job["result"]["path"] == "lesson.jpg"
+            assert job["result"]["retention"]["mime_type"] == "image/jpeg"
+            assert job["result"]["mcp_result"]["content"][0]["type"] == "text"
+        elif label == "missing":
+            assert job["result"] == {"mcp_result": {"content": None}}
+        else:
+            assert job["result"] == payload
+    assert image_retention.prune_images(database, 7, apply=True)["images"] == 0
+    store.close()
+
+
+def test_shared_output_pages_survive_replay_and_partial_retention(installation):
+    store = Store(installation / "server")
+    store.register("local", "instance", {"project": "b" * 64})
+    task = store.create_task("owner", "local/project", "Repeat reads")
+    output = "文字" * 10000
+    keys = []
+    for i, (cursor, text) in enumerate([(0, output), (0, output), (0, output + "!"), (1, output)]):
+        job = store.enqueue(task, "read_process", {"cursor": cursor}, str(i), 20)
+        store.claim("local", "instance", 1)
+        result = {
+            "process_id": "one",
+            "status": "completed",
+            "exit_code": 0,
+            "cursor": cursor,
+            "next_cursor": cursor + len(text.encode()),
+            "output": text,
+        }
+        jid = job["job_id"]
+        keys.append(jid)
+        store.complete("local", jid, "instance", "succeeded", result)
+        store.complete("local", jid, "instance", "succeeded", result)
+        assert store.job(jid, "owner")["result"] == result
+    assert store.db.execute("SELECT count(*) FROM payloads").fetchone()[0] == 3
+    assert store.db.execute("SELECT count(*) FROM payload_refs").fetchone()[0] == 4
+    assert store.db.execute("SELECT max(length(body)) FROM payloads").fetchone()[0] < len(
+        output.encode()
+    )
+    assert store.db.execute("SELECT max(length(result)) FROM jobs").fetchone()[0] < 512
+    with store.db:
+        store.db.execute(
+            "UPDATE jobs SET updated=? WHERE id=?", (time.time() - 60 * 86400, keys[0])
+        )
+    store.update_task(task["id"], "owner", "completed", "done", [])
+    store.close()
+    retention(installation, days=30, apply=True)
+    store = Store(installation / "server")
+    assert store.job(keys[0], "owner")["result"]["retention"]
+    assert store.job(keys[1], "owner")["result"]["output"] == output
+    assert store.db.execute("SELECT count(*) FROM payloads").fetchone()[0] == 3
+    with store.db:
+        store.db.execute("UPDATE jobs SET updated=?", (time.time() - 60 * 86400,))
+    retention(installation, days=30, apply=True)
+    assert store.db.execute("SELECT count(*) FROM payloads").fetchone()[0] == 0
+    assert store.db.execute("SELECT count(*) FROM payload_refs").fetchone()[0] == 0
+    store.close()
+
+
+def test_tiny_output_retention_does_not_grow_results(installation):
+    store = Store(installation / "server")
+    store.register("local", "instance", {"project": "b" * 64})
+    task = store.create_task("owner", "local/project", "Short output")
+    jid = store.enqueue(task, "read_process", {}, None, 20)["job_id"]
+    store.claim("local", "instance", 1)
+    result = {
+        "process_id": "a" * 32,
+        "status": "completed",
+        "exit_code": 0,
+        "cursor": 0,
+        "next_cursor": 1,
+        "has_more": False,
+        "output": "x",
+    }
+    store.complete("local", jid, "instance", "succeeded", result)
+    store.update_task(task["id"], "owner", "completed", "done", [])
+    with store.db:
+        store.db.execute("UPDATE jobs SET updated=?", (time.time() - 60 * 86400,))
+    assert retention(installation, days=30, apply=True)["reclaimed_payload_bytes"] == 0
+    assert store.job(jid, "owner")["result"] == result
+    assert store.one("SELECT count(*) AS n FROM payload_refs")["n"] == 0
+    store.close()

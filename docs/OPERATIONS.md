@@ -106,7 +106,26 @@ uv run webcodex call work_on_project --arguments '@args.json'
 
 斷線重試同一次操作，沿用相同 `request_id` 與參數；改完程式再跑測試則換新 ID。`unknown` 可能已執行，不應自動重送。停止程序用 `cancel_process(task_id, process_id)`；取消尚未開始的工作用 `job_cancel(job_id)`。
 
-需要 shell 時，`exec_command` 的 `command` 在 Windows 使用 PowerShell，Ubuntu／WSL2 使用 Bash；不能與 `argv` 同時提供。加 `tty: true` 可開啟 ConPTY／PTY，再使用 `write_stdin`、`resize_terminal`。`cd` 與環境變數只在同一個 live shell 內延續。
+需要 shell 時，`exec_command` 的 `command` 在 Windows 使用 PowerShell，Ubuntu／WSL2 使用 Bash；不能與 `argv` 同時提供。在 Linux 上，`command` 模式和直接執行 `rg` 預設關閉標準輸入，命令內的管線和重新導向仍可使用。需要互動時，加 `tty: true` 可開啟 ConPTY／PTY，再使用 `write_stdin`、`resize_terminal`。`cd` 與環境變數只在同一個 live shell 內延續。
+
+## 程序同步與輸出儲存
+
+Server 和 Runner 都更新後，Runner 隨領取工作分批核對未結束的本機程序，每批最多 128 筆。程序結束時只回報狀態、退出碼、時間與輸出長度，已完成或封存的任務也能同步。歷史 `job_get` 保留當時的結果，任務進度顯示最新狀態。任務中心讀取尾端不會推進模型的讀取位置。任務卡、管理介面和等待流程共用相同位置的進行中讀取，等待流程可重用最近 10 秒的空頁，收到結束狀態就能接著讀取。
+
+新的單張 `view_image` 回傳圖以二進位存入同一份 SQLite 的 `payloads` 表。命令輸出小於 256 位元組時直接保留，較大的輸出在同一任務、程序和起始位置按實際內容共用。至少 1 KiB 的輸出會在節省空間時採用 DEFLATE。最後一個引用移除後才釋放共用內容。舊紀錄仍可讀取，升級不批次重寫歷史資料。Runner 保留本機日誌，供斷線後續讀。
+
+## 匯出研究資料
+
+在 Server 主機指定新的檔名。省略 `--task-id` 會逐一匯出所有任務，每個任務各自取得一致的讀取快照。
+
+```sh
+uv run webcodex export-research --config-dir <設定目錄> --destination research.sqlite3 --task-id <任務ID>
+```
+
+匯出檔包含任務標題、摘要、狀態、工具呼叫順序、程序和事件。預設排除工具參數、回傳內容和圖片。需要分析原始參數時加上 `--include-arguments`，參數可能包含指令、檔案內容和憑證。任務摘要本身也可能含有私人資訊。
+
+- `timings.queue_seconds` 是排隊到領取的時間，`execution_seconds` 是領取到工作結果更新的經過時間，含傳輸與等待。缺少時間紀錄時保留空值。命令成敗另查 `processes.exit_code`。
+- 呼叫 `task_update` 時可加上 `research` 物件，按實際情況填寫 `ping_stack_version`、`strategy`、`model`、`reasoning_effort`、`validation`、`intervention`。每次回報在 `research` 檢視表中各占一列。單獨回報不改任務更新時間。舊資料不推測模型或策略，`task.instruction_added` 事件只記錄指示編號與時間。
 
 ## 擴充與延續
 

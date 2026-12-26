@@ -130,6 +130,19 @@ def main():
     backup_cmd = commands.add_parser("backup", help="備份設定與 SQLite 狀態")
     backup_cmd.add_argument("--config-dir", default=DEFAULT_DIR, type=Path)
     backup_cmd.add_argument("--destination", type=Path)
+    research = commands.add_parser(
+        "export-research", help="將任務與程序紀錄匯出為獨立 SQLite 資料庫"
+    )
+    research.add_argument("--config-dir", default=DEFAULT_DIR, type=Path)
+    research.add_argument("--destination", type=Path, required=True)
+    research.add_argument("--task-id")
+    research.add_argument(
+        "--include-arguments", action="store_true", help="包含可能有敏感內容的工具參數"
+    )
+    images = commands.add_parser("prune-images", help="移除已完成或封存任務的 view_image 回傳圖")
+    images.add_argument("--config-dir", default=DEFAULT_DIR, type=Path)
+    images.add_argument("--days", type=int, required=True)
+    images.add_argument("--apply", action="store_true")
     clean = commands.add_parser("retention", help="預覽或清理已結束工作的輸出與附件")
     clean.add_argument("--config-dir", default=DEFAULT_DIR, type=Path)
     clean.add_argument("--days", type=int)
@@ -197,6 +210,23 @@ def main():
             from .maintenance import backup
 
             output(backup(args.config_dir, args.destination))
+        elif args.command == "export-research":
+            from .research import export_research
+
+            server = load_config(args.config_dir / "server.json", ServerConfig)
+            output(
+                export_research(
+                    server.state_dir / "state.sqlite3",
+                    args.destination,
+                    task_id=args.task_id,
+                    include_arguments=args.include_arguments,
+                )
+            )
+        elif args.command == "prune-images":
+            from .image_retention import prune_images
+
+            server = load_config(args.config_dir / "server.json", ServerConfig)
+            output(prune_images(server.state_dir / "state.sqlite3", args.days, apply=args.apply))
         elif args.command == "retention":
             from .maintenance import retention
 
