@@ -26,10 +26,15 @@ function draw({on, action, locked}) {
   if (state.edge?.isConnected || !document.documentElement) return;
   const edge = state.edge = document.createElement('div');
   edge.popover = 'manual';
-  edge.style.cssText = 'all:initial;position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 0 5px rgb(255 209 0 / 68%);background:transparent';
-  if (locked) edge.style.boxShadow = 'none';
+  edge.style.cssText = 'all:initial;position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;background:transparent';
+  // Keep the border inside classic scrollbars while the overlay spans the viewport.
   edge.setAttribute('aria-hidden', 'true');
   const root = edge.attachShadow({mode:'closed'});
+  if (!locked) {
+    const frame = document.createElement('div');
+    frame.style.cssText = 'position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 0 5px rgb(255 209 0 / 68%)';
+    root.append(frame);
+  }
   const stop = document.createElement('button');
   stop.type = 'button';
   stop.tabIndex = -1;

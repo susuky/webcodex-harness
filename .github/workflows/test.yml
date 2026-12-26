@@ -68,8 +68,15 @@ jobs:
       - run: uv run webcodex doctor
       - run: cargo --version
       - run: rg --version
-      - run: uv run pytest -q -ra
+      - name: Run full test suite
         if: env.FULL_PYTEST == 'true'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            xvfb-run -a uv run pytest -q -ra
+          else
+            uv run pytest -q -ra
+          fi
         env:
           WEBCODEX_TEST_BROWSER_MCP: '${{ runner.temp }}/webcodex-browser/node_modules/@playwright/mcp/cli.js'
       - name: Verify workspace boundaries

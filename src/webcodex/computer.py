@@ -277,7 +277,9 @@ class Computer:
         from .semantic import CONTROL_ACTIONS, run_request, validate_request
 
         if background and (os.name != "nt" or action == "focus"):
-            raise ValueError("Windows background control supports invoke and set_text without focus")
+            raise ValueError(
+                "Windows background control supports invoke and set_text without focus"
+            )
         if action not in CONTROL_ACTIONS:
             raise ValueError("Control action must be invoke, focus or set_text")
         request = validate_request(

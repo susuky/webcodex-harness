@@ -52,7 +52,9 @@ async def test_open_task_only_records_metadata_and_reads_its_workspace(harness):
             assert specs[name].annotations.destructiveHint is True
         assert specs["exec_command"].annotations.openWorldHint is True
 
-        opened = await call(client, "work_on_project", {"project": "local/project", "title": "Inspect"})
+        opened = await call(
+            client, "work_on_project", {"project": "local/project", "title": "Inspect"}
+        )
         task_id = opened["task"]["id"]
         reopened = await call(client, "work_on_project", {"task_id": task_id})
         assert reopened["task"]["id"] == task_id

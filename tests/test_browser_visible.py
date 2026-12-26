@@ -29,6 +29,7 @@ async def test_visible_browser_handoff(tmp_path):
     thread.start()
     params = StdioServerParameters(
         command=shutil.which("node"),
+        env={k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY") if k in os.environ},
         args=[
             str(plugin / "visible.cjs"),
             os.environ["WEBCODEX_TEST_BROWSER_MCP"],
